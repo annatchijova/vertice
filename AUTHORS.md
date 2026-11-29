@@ -16,8 +16,8 @@
 - Frontend implementation and application interfaces.
 - Translation of product requirements into functional user workflows.
 - Frontend integration with the project's backend and blockchain functionality.
-- Interface implementation, debugging, and technical collaboration during the hackathon.
-- Contributions to the delivery of the working hackathon prototype.
+- Interface implementation, debugging, and technical collaboration during the project-sprint.
+- Contributions to the delivery of the working project-sprint prototype.
 
 ## Project History
 
