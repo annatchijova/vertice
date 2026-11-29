@@ -1,0 +1,100 @@
+import base64
+import unittest
+from unittest.mock import patch
+
+import intake
+import mcp_server
+
+
+class IntakeTests(unittest.TestCase):
+    def test_document_text_and_digest(self):
+        payload = base64.b64encode(b"invoice INV-1\namount 50").decode()
+        result = mcp_server.upload_document("invoice.txt", payload)
+        self.assertEqual(result["text"], "invoice INV-1\namount 50")
+        self.assertEqual(result["status"], "EXTRACTED_UNVERIFIED")
+        self.assertEqual(len(result["sha256"]), 64)
+
+    def test_document_rejects_bad_input(self):
+        self.assertFalse(mcp_server.upload_document("../secret.txt", "YQ==")["ok"])
+        self.assertFalse(mcp_server.upload_document("file.txt", "not base64")["ok"])
+        self.assertFalse(mcp_server.upload_document("file.exe", "YQ==")["ok"])
+
+    def test_pdf_extracts_text(self):
+        from pypdf import PdfWriter
+        import io
+        writer = PdfWriter()
+        writer.add_blank_page(width=72, height=72)
+        output = io.BytesIO()
+        writer.write(output)
+        result = mcp_server.upload_document("sample.pdf", base64.b64encode(output.getvalue()).decode())
+        self.assertEqual(result["status"], "NO_EXTRACTABLE_TEXT")
+
+    def test_mail_requires_configuration_without_exposing_secrets(self):
+        with patch.dict("os.environ", {"VERTICE_IMAP_PASSWORD": "canary-secret"}, clear=True):
+            result = mcp_server.list_mail_messages()
+        self.assertFalse(result["ok"])
+        self.assertNotIn("canary-secret", str(result))
+
+    def test_mail_password_file_is_used_without_serializing_secret(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8") as credential:
+            credential.write("canary-secret")
+            credential.flush()
+            with patch.dict("os.environ", {"VERTICE_IMAP_HOST": "mail.example.com", "VERTICE_IMAP_USER": "user", "VERTICE_IMAP_PASSWORD_FILE": credential.name}, clear=True):
+                host, user, password = intake._mail_config()
+        self.assertEqual((host, user, password), ("mail.example.com", "user", "canary-secret"))
+
+    def test_mail_uses_peek_and_read_only_inbox(self):
+        class FakeConnection:
+            def __init__(self):
+                self.calls = []
+            def select(self, mailbox, readonly):
+                self.calls.append((mailbox, readonly))
+                return "OK", [b"1"]
+            def uid(self, command, *args):
+                self.calls.append((command, *args))
+                if command == "search":
+                    return "OK", [b"42"]
+                return "OK", [(b"42", b"From: supplier@example.com\r\nSubject: Invoice\r\n\r\nHello")]
+            def login(self, *_):
+                return "OK", []
+            def logout(self):
+                pass
+        fake = FakeConnection()
+        with patch.dict("os.environ", {"VERTICE_IMAP_HOST": "mail.example.com", "VERTICE_IMAP_USER": "user", "VERTICE_IMAP_PASSWORD": "secret"}), patch.object(intake.imaplib, "IMAP4_SSL", return_value=fake):
+            result = mcp_server.read_mail_message("42")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["messages"][0]["text"], "Hello")
+        self.assertIn(("INBOX", True), fake.calls)
+        self.assertIn(("fetch", "42", f"(BODY.PEEK[]<0.{intake.MAX_DOCUMENT_BYTES + 1}>)"), fake.calls)
+
+    def test_missing_uid_is_not_reported_as_success(self):
+        class MissingConnection:
+            def uid(self, *_):
+                return "OK", [None]
+            def logout(self):
+                pass
+        with patch.object(intake, "_connect", return_value=MissingConnection()):
+            result = mcp_server.read_mail_message("42")
+        self.assertFalse(result["ok"])
+
+    def test_imap_authentication_error_is_bounded(self):
+        import imaplib
+        with patch.object(intake, "_connect", side_effect=imaplib.IMAP4.error("canary-secret")):
+            result = mcp_server.list_mail_messages()
+        self.assertFalse(result["ok"])
+        self.assertNotIn("canary-secret", str(result))
+
+    def test_large_mail_is_not_parsed(self):
+        class LargeConnection:
+            def uid(self, *_):
+                return "OK", [(b"42", b"x" * (intake.MAX_DOCUMENT_BYTES + 1))]
+            def logout(self):
+                pass
+        with patch.object(intake, "_connect", return_value=LargeConnection()):
+            result = mcp_server.read_mail_message("42")
+        self.assertEqual(result["messages"], [{"uid": "42", "status": "TOO_LARGE"}])
+
+
+if __name__ == "__main__":
+    unittest.main()

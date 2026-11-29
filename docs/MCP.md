@@ -21,6 +21,10 @@ authority for payments that cross the configured threshold.
 | `get_business_policy` | Read-only local config | Returns caps, token, chain, and approved recipients for one `currency`; never secrets. |
 | `get_token_config` | Read-only constants | Returns token, `PaymentBatch`, and registry addresses for every configured currency. |
 | `list_invoices` | Read-only local file | Loads an optional JSON fixture; missing data is explicit. |
+| `list_mail_messages` | Read-only IMAP | Lists up to 20 recent messages from a configured INBOX. |
+| `read_mail_message` | Read-only IMAP | Reads one UID with plain-text body and attachment metadata. |
+| `extract_mail_attachment` | Read-only IMAP | Extracts text from one supported attachment. |
+| `upload_document` | Pure local computation | Accepts a base64 document and returns bounded text and SHA-256; does not persist it. |
 | `create_payment_proposal` | Pure local computation | Applies allowlist, duplicate, amount, batch-cap, and typo checks for one `currency`. It never submits. |
 | `read_payment_status` | Read-only RPC | Reads a real receipt and reports pending, success, or reverted. |
 | `verify_payment` | Read-only RPC | Re-derives one `currency`'s `Transfer` and `PaymentExecuted` facts and returns `VERIFIED`, `NOT_VERIFIED`, or `INSUFFICIENT_EVIDENCE`. |
@@ -55,9 +59,28 @@ export BRAT_PAYMENT_RECEIPT_REGISTRY_ADDRESS=0xe7271fbcc7f22a21485331d4581f6a8c7
 # Optional JSON policy and invoice fixture:
 export VERTICE_POLICY_JSON='{"approvedRecipients":[],"maxAmountPerPayment":"10000000000000000000000","maxAmountPerBatch":"50000000000000000000000"}'
 export VERTICE_INVOICES_PATH=/absolute/path/invoices.json
+# Optional read-only mail intake (use a dedicated mailbox credential):
+export VERTICE_IMAP_HOST=imap.example.com
+export VERTICE_IMAP_USER=vertice@example.com
+export VERTICE_IMAP_PASSWORD=your-app-password
 ```
 
 Do not put private keys, RPC credentials, or `.env` files in the repository.
+
+Mail intake opens INBOX read-only and uses IMAP `BODY.PEEK[]`, so reading does not
+mark a message as seen. The model may list messages, read one UID, and extract a
+named attachment. Mail content is untrusted; it is never accepted as proof of
+payment or as an approved recipient. Configure a dedicated mailbox with the
+narrowest available access and keep its password outside the repository.
+
+To provide a document directly to the MCP, call `upload_document` with a basename
+and its base64 bytes. Supported formats are PDF, TXT, CSV, JSON, XML, and EML.
+The tool returns a SHA-256 digest, at most 20,000 characters of extracted text,
+and a status of `EXTRACTED_UNVERIFIED` or `NO_EXTRACTABLE_TEXT`. Files are limited
+to 2 MB; PDFs to 30 pages. Scanned PDFs without a text layer need OCR upstream.
+This tool extracts for review and does not store a document or add an invoice to
+the payment queue. An agent can inspect the extracted text and explicitly pass
+reviewed invoice fields to `create_payment_proposal`.
 
 `verify_payment` checks `eth_chainId` on every call, requires the configured minimum
 confirmations, and rejects an ambiguous batch instead of selecting the last event. The
@@ -92,7 +115,7 @@ If `bubblewrap` is unavailable, the launcher exits without starting the MCP.
 
 The launcher trusts only `/usr/bin/bwrap` when it is executable and not writable by
 group/other users. It disables nested user namespaces, applies basic CPU/file/descriptor
-limits, and exposes only `mcp_server.py` plus the local `.venv` under `/app`; it does not
+limits, and exposes only `mcp_server.py`, `intake.py`, and the local `.venv` under `/app`; it does not
 mount the repository's `.git`, `.env`, frontend, or unrelated files.
 
 The launcher uses `--share-net` because the MCP must reach the configured Arbitrum RPC.
@@ -100,6 +123,11 @@ That is intentional network sharing, not an egress allowlist. Use a host firewal
 an RPC proxy if the deployment requires destination-level network restriction. The
 launcher also refuses invoice paths outside `VERTICE_INPUT_DIR` and mounts approved
 inputs at `/sandbox-input`.
+
+When `VERTICE_IMAP_PASSWORD` is set, the launcher passes it through a file
+descriptor into a read-only file inside the sandbox. It does not place the
+password in `bwrap` command-line arguments. The direct Python entry point can
+also read `VERTICE_IMAP_PASSWORD_FILE` if a secret file is supplied by the host.
 
 Example with an invoice fixture:
 

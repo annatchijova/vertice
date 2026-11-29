@@ -18,8 +18,8 @@ if (( 8#$BWRAP_MODE & 18 )); then
   exit 78
 fi
 
-if [[ ! -f "$PROJECT_DIR/mcp_server.py" || ! -x "$PROJECT_DIR/.venv/bin/python" ]]; then
-  echo "mcp_server.py or the local MCP virtualenv is missing from $PROJECT_DIR" >&2
+if [[ ! -f "$PROJECT_DIR/mcp_server.py" || ! -f "$PROJECT_DIR/intake.py" || ! -x "$PROJECT_DIR/.venv/bin/python" ]]; then
+  echo "MCP source files or the local MCP virtualenv are missing from $PROJECT_DIR" >&2
   echo "or .venv/bin/python is not installed; run: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt" >&2
   exit 78
 fi
@@ -55,6 +55,7 @@ ARGS=(
   --ro-bind /etc /etc
   --dir /app
   --ro-bind "$PROJECT_DIR/mcp_server.py" /app/mcp_server.py
+  --ro-bind "$PROJECT_DIR/intake.py" /app/intake.py
   --ro-bind "$PROJECT_DIR/.venv" /app/.venv
   --chmod 0555 /app
   --tmpfs /home
@@ -104,6 +105,28 @@ for name in \
     ARGS+=(--setenv "$name" "$value")
   fi
 done
+
+for name in VERTICE_IMAP_HOST VERTICE_IMAP_USER; do
+  value="${!name-}"
+  if [[ -n "$value" ]]; then
+    ARGS+=(--setenv "$name" "$value")
+  fi
+done
+
+# Pass the password through a file descriptor so it never appears in bwrap's
+# command-line arguments (visible to process listings). The inner environment
+# points to a private, read-only file instead.
+if [[ -n "${VERTICE_IMAP_PASSWORD-}" ]]; then
+  exec 3< <(printf '%s' "$VERTICE_IMAP_PASSWORD")
+  unset VERTICE_IMAP_PASSWORD
+  ARGS+=(
+    --dir /run
+    --dir /run/secrets
+    --perms 0444
+    --ro-bind-data 3 /run/secrets/imap-password
+    --setenv VERTICE_IMAP_PASSWORD_FILE /run/secrets/imap-password
+  )
+fi
 
 if [[ -n "$INVOICE_RELATIVE" ]]; then
   ARGS+=(

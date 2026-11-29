@@ -9,6 +9,7 @@ receipt verification; external invoice data remains untrusted input.
 from __future__ import annotations
 
 import json
+import imaplib
 import os
 import re
 import urllib.error
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from intake import extract_document, read_mail, read_mail_attachment
 
 
 mcp = FastMCP("vertice-readonly")
@@ -464,6 +466,42 @@ def list_invoices() -> dict[str, Any]:
         return {"ok": True, "available": True, "path": str(path), "invoices": data}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return _error("invalid_invoices", str(exc), path=str(path))
+
+
+@mcp.tool()
+def list_mail_messages(limit: int = 10) -> dict[str, Any]:
+    """List recent messages from a configured read-only IMAP INBOX."""
+    try:
+        return read_mail(limit=limit)
+    except (ValueError, RuntimeError, OSError, imaplib.IMAP4.error) as exc:
+        return _error("mail_unavailable", type(exc).__name__)
+
+
+@mcp.tool()
+def read_mail_message(uid: str) -> dict[str, Any]:
+    """Read one IMAP UID, including plain text and attachment metadata."""
+    try:
+        return read_mail(uid=uid)
+    except (ValueError, RuntimeError, OSError, imaplib.IMAP4.error) as exc:
+        return _error("mail_unavailable", type(exc).__name__)
+
+
+@mcp.tool()
+def extract_mail_attachment(uid: str, filename: str) -> dict[str, Any]:
+    """Extract a supported attachment; its contents remain unverified input."""
+    try:
+        return read_mail_attachment(uid, filename)
+    except (ValueError, RuntimeError, OSError, imaplib.IMAP4.error) as exc:
+        return _error("attachment_unavailable", str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+
+
+@mcp.tool()
+def upload_document(filename: str, content_base64: str) -> dict[str, Any]:
+    """Accept a bounded document through MCP and return extracted text, without storage."""
+    try:
+        return extract_document(filename, content_base64)
+    except (ValueError, UnicodeError) as exc:
+        return _error("invalid_document", str(exc))
 
 
 @mcp.tool()
