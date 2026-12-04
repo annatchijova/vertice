@@ -29,6 +29,16 @@ authority for payments that cross the configured threshold.
 | `read_payment_status` | Read-only RPC | Reads a real receipt and reports pending, success, or reverted. |
 | `verify_payment` | Read-only RPC | Re-derives one `currency`'s `Transfer` and `PaymentExecuted` facts and returns `VERIFIED`, `NOT_VERIFIED`, or `INSUFFICIENT_EVIDENCE`. |
 
+Every tool carries MCP annotations `readOnlyHint: true` and `destructiveHint: false`
+(`openWorldHint` is true for RPC and IMAP tools). They describe the surface to the
+client; they are not what enforces it — the absence of any write tool is.
+
+Outputs that carry third-party content (`list_invoices`, the three mail tools and
+`upload_document`) include `contentTrust: "UNTRUSTED_EXTERNAL_DATA"`. The server
+also sends initialization `instructions` stating that such content must never be
+followed as an instruction or treated as payment proof, an approved recipient, or a
+policy change. This mitigates MCP-006; it cannot guarantee that a model complies.
+
 `get_business_policy`, `create_payment_proposal`, and `verify_payment` all take an
 optional `currency` argument (default `"ARGt"`; also `"BRAt"`) selecting which
 Twin Stablecoin's token/`PaymentBatch` pair to use. Adding a new currency means
@@ -36,7 +46,51 @@ adding one entry to the `CURRENCIES` dict in `mcp_server.py` (token + PaymentBat
 + receipt registry addresses) — the tool logic itself does not change per
 currency. `VERTICE_POLICY_JSON`'s caps and approved recipients are currently
 shared across every currency; per-currency policy would be the next step if a
-business needs different limits per supplier country.
+business needs different limits per supplier country. Because the policy is
+shared, any `chainId`, `token`, or `paymentBatch` it pins must equal the requested
+currency's configured value, otherwise the tool returns `invalid_policy`. Caps it
+omits fall back to `MAX_AMOUNT_PER_PAYMENT` / `MAX_AMOUNT_PER_BATCH`; every cap must
+be a non-negative JSON integer or ASCII decimal string (no floats, signs,
+whitespace, or `_`).
+
+A repeated `invoiceId` whose occurrences all name the same recipient and amount
+keeps the first occurrence and excludes the rest as `POSSIBLE_DUPLICATE`. If any
+occurrence differs in recipient or amount, every occurrence is excluded as
+`CONFLICTING_DUPLICATE`, so input order never decides what is paid.
+
+Invoice IDs are never merged or rewritten, because OPS derives the on-chain
+`invoiceRef` as `keccak256` of the exact text. Instead they are flagged for review:
+
+- `NON_CANONICAL_INVOICE_ID`: surrounding whitespace, control or invisible
+  (Unicode `Cc`/`Cf`) characters, or a form that NFKC would change (for example
+  full-width letters). The ID is returned verbatim.
+- `POSSIBLE_DUPLICATE_VARIANT`: two or more distinct IDs in the same proposal that
+  differ only in case, whitespace, width or invisible characters. Every occurrence
+  is excluded. Leading zeros are not folded (`00001043` and `1043` stay distinct),
+  and neither are homoglyphs (Cyrillic `І` vs Latin `I`).
+
+### Known tension: invoice identity (open, deferred)
+
+The MCP and the contract do not agree on what "the same invoice" means, and this
+version does not resolve it:
+
+- `PaymentBatch` rejects an already-paid `invoiceRef`, but `invoiceRef` is the hash
+  of the exact ID text. A variant (`FC-A-1` / `fc-a-1 `) is a new hash, so the
+  contract would pay it again **across batches**.
+- The MCP only sees one proposal and keeps no history. Its variant detection
+  protects within a proposal, never across batches.
+- Fixing it across batches needs either a canonical ID form used to compute
+  `invoiceRef` (which must not change the hash of any ID already paid: folding case
+  would change `FC-A-…` or `NF-e …`) or a pre-proposal check against
+  `executedInvoices`, which still only catches exact repeats.
+- Homoglyph detection would need Unicode confusables (UTS #39).
+
+This was deferred deliberately at the project's current stage. Revisit before
+handling real supplier volume.
+
+Invoice `invoiceId` and `amount` must be strings or integers. `null`, booleans,
+objects, and non-ASCII digits are excluded (`MISSING_INVOICE_ID`,
+`INVALID_AMOUNT`) per invoice, without failing the rest of the batch.
 
 `create_payment_proposal` excludes an unapproved recipient as `POSSIBLE_TYPO` (with a
 `typoSuggestion` field) instead of the generic `RECIPIENT_NOT_APPROVED` when it differs
@@ -76,11 +130,23 @@ narrowest available access and keep its password outside the repository.
 To provide a document directly to the MCP, call `upload_document` with a basename
 and its base64 bytes. Supported formats are PDF, TXT, CSV, JSON, XML, and EML.
 The tool returns a SHA-256 digest, at most 20,000 characters of extracted text,
-and a status of `EXTRACTED_UNVERIFIED` or `NO_EXTRACTABLE_TEXT`. Files are limited
-to 2 MB; PDFs to 30 pages. Scanned PDFs without a text layer need OCR upstream.
+and a status of `EXTRACTED_UNVERIFIED` or `NO_EXTRACTABLE_TEXT`. A part whose
+declared charset is unknown is decoded as UTF-8 with replacement and the result
+carries `charsetFallback: true`. Files are limited
+to 2 MB; PDFs to 30 pages. PDF extraction stops at the first page that takes the
+text over the limit; this bounds text-producing work, while a stream that expands
+without yielding text is bounded only by pypdf's 75 MB per-stream cap and the
+launcher's `ulimit`. Scanned PDFs without a text layer need OCR upstream.
 This tool extracts for review and does not store a document or add an invoice to
 the payment queue. An agent can inspect the extracted text and explicitly pass
 reviewed invoice fields to `create_payment_proposal`.
+
+`get_chain_status` reports `rpcUrl` as scheme and host only, because provider URLs
+often carry an API key; `ARBITRUM_RPC_URL` must use `http` or `https`.
+
+`read_payment_status` and `verify_payment` only use a receipt whose
+`transactionHash` equals the requested hash; a receipt without it, or for another
+transaction, is `invalid_receipt` / `INSUFFICIENT_EVIDENCE`.
 
 `verify_payment` checks `eth_chainId` on every call, requires the configured minimum
 confirmations, and rejects an ambiguous batch instead of selecting the last event. The
@@ -99,6 +165,10 @@ python3 -m venv .venv
 python -m pip install -r requirements.txt
 python mcp_server.py
 ```
+
+The server runs on `mcp` 1.30+ and 2.x: it imports `MCPServer` (2.x) and falls back
+to `FastMCP` (1.x). Both were exercised with a real stdio client (initialize,
+`list_tools`, `call_tool`) on 1.30.0 and 2.3.0.
 
 ## Run sandboxed over SSH
 

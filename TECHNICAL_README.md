@@ -52,7 +52,11 @@ The tool and pattern inventory is in [`docs/TOOLS.md`](docs/TOOLS.md).
   optional `currency` parameter, defaulting to `ARGt`. Adding a currency is an entry in
   `CURRENCIES`; the rest of the file has no per-currency conditional logic.
 - `VERTICE_POLICY_JSON` is currently one policy shared by all configured currencies.
-  Different caps by country or supplier are not implemented.
+  Different caps by country or supplier are not implemented. Because it is shared, a
+  `chainId`, `token`, or `paymentBatch` pinned in it must match the requested currency's
+  configuration; a mismatch returns `invalid_policy` instead of a proposal naming the
+  wrong token. Caps omitted from it fall back to `MAX_AMOUNT_PER_PAYMENT` /
+  `MAX_AMOUNT_PER_BATCH`, and must be exact base-unit integers.
 
 ## Red-team and MCP hardening
 
@@ -64,15 +68,26 @@ The complete adversarial audit and applied remediations are in
 - rejecting ambiguous `(PaymentExecuted, Transfer)` pairs instead of selecting the last event;
 - requiring the transaction to target the configured `PaymentBatch`;
 - bounding input and RPC response sizes with limits such as `MAX_INVOICES`,
-  `MAX_FIELD_LENGTH`, and `MAX_RPC_RESPONSE_BYTES`.
+  `MAX_FIELD_LENGTH`, and `MAX_RPC_RESPONSE_BYTES`;
+- round 3 (2026-12-04): ASCII-only amounts, no `"None"` invoice IDs, per-currency policy
+  consistency, a redacted `rpcUrl`, an http(s)-only RPC scheme, structured errors for
+  malformed receipts, and unknown-charset mail handled without breaking the INBOX.
 
 The process can run through `scripts/run_mcp_sandboxed.sh` using bubblewrap; it fails
 closed when `bwrap` is unavailable.
 
 **Open items:** the MCP does not provide operating-system isolation outside the optional
-launcher (MCP-001), and invoice content reaches the agent as unstructured data without
-an explicit untrusted-data marker (MCP-006). Neither issue adds a signing or fund
-transfer tool to the MCP.
+launcher (MCP-001). MCP-006 is mitigated, not closed: every output carrying invoice, mail
+or document content is marked `contentTrust: UNTRUSTED_EXTERNAL_DATA` and the server's
+initialization instructions state that such content is never an instruction, proof or
+policy change, but whether the agent honors that depends on the client and the model.
+Neither issue adds a signing or fund transfer tool to the MCP.
+
+**Known tension, deferred:** invoice identity is exact-text on-chain (`invoiceRef =
+keccak256(id)`), so an ID variant could be paid again in a later batch. The MCP flags
+variants only within one proposal (`POSSIBLE_DUPLICATE_VARIANT`,
+`NON_CANONICAL_INVOICE_ID`). Options and constraints are in
+[`docs/MCP.md`](docs/MCP.md#known-tension-invoice-identity-open-deferred).
 
 ## Recipient typo detection
 
@@ -108,7 +123,7 @@ human review.
 
 ```shell
 forge test                                    # 41/41, contracts
-python3 -m unittest test_mcp_server.py -v     # 4/4, MCP
+python3 -m unittest test_mcp_server.py test_intake.py -v   # 48/48, MCP and intake
 ```
 
 To repeat the live ARGt verification, see [`docs/MCP.md`](docs/MCP.md) and pass the
