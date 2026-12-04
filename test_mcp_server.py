@@ -325,5 +325,53 @@ class DuplicateInvoiceTests(unittest.TestCase):
         self.assertEqual(result["totalAmount"], "7")
 
 
+class InvoiceIdVariantTests(unittest.TestCase):
+    """Option 4 (2026-12-04): flag non-canonical IDs and near-identical
+    variants for human review; never merge or rewrite an ID."""
+
+    def propose(self, invoices):
+        with patch.dict("os.environ", {"VERTICE_POLICY_JSON": POLICY}):
+            return mcp_server.create_payment_proposal(invoices)
+
+    def invoice(self, invoice_id, amount="10"):
+        return {"invoiceId": invoice_id, "recipient": RECIPIENT, "amount": amount}
+
+    def test_non_canonical_ids_are_excluded_and_kept_verbatim(self):
+        for invoice_id in (" INV-1", "INV-1 ", "INV\u200b-1", "INV\t-1", "\uff29NV-1", "INV\ufeff-1"):
+            result = self.propose([self.invoice(invoice_id)])
+            self.assertEqual(result["accepted"], [], repr(invoice_id))
+            excluded = result["excluded"][0]
+            self.assertIn("NON_CANONICAL_INVOICE_ID", excluded["reasons"], repr(invoice_id))
+            self.assertEqual(excluded["invoiceId"], invoice_id)
+
+    def test_real_invoice_number_formats_remain_canonical(self):
+        ids = ["FC-A-0001-00001043", "NF-e 000.482.115", "FE-LC-2026-00915", "CFDI A-3318"]
+        result = self.propose([self.invoice(invoice_id, "1") for invoice_id in ids])
+        self.assertEqual([item["invoiceId"] for item in result["accepted"]], ids)
+
+    def test_case_variants_exclude_every_occurrence(self):
+        result = self.propose([self.invoice("FC-A-1"), self.invoice("fc-a-1")])
+        self.assertEqual(result["accepted"], [])
+        for item in result["excluded"]:
+            self.assertIn("POSSIBLE_DUPLICATE_VARIANT", item["reasons"])
+
+    def test_whitespace_and_invisible_variants_are_detected(self):
+        for variant in ("NF-e  000.482.115", "NF-e\u200b 000.482.115", "nf-e 000.482.115"):
+            result = self.propose([self.invoice("NF-e 000.482.115"), self.invoice(variant)])
+            self.assertEqual(result["accepted"], [], repr(variant))
+            canonical = next(item for item in result["excluded"] if item["invoiceId"] == "NF-e 000.482.115")
+            self.assertEqual(canonical["reasons"], ["POSSIBLE_DUPLICATE_VARIANT"])
+
+    def test_leading_zeros_are_not_treated_as_variants(self):
+        result = self.propose([self.invoice("00001043"), self.invoice("1043")])
+        self.assertEqual(len(result["accepted"]), 2)
+
+    def test_homoglyph_variant_is_a_documented_limitation(self):
+        # Cyrillic I (U+0406) is not folded: both are accepted. Pinned so that
+        # adding UTS #39 confusables later is a visible behavior change.
+        result = self.propose([self.invoice("INV-1"), self.invoice("\u0406NV-1")])
+        self.assertEqual(len(result["accepted"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

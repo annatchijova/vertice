@@ -12,6 +12,7 @@ import json
 import imaplib
 import os
 import re
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -612,6 +613,40 @@ def _payment_key(invoice: dict[str, Any]) -> tuple[str, Any]:
     return recipient, amount
 
 
+def _is_canonical_invoice_id(invoice_id: str) -> bool:
+    """No surrounding whitespace, no control/format (invisible) characters,
+    and already in NFKC form (no full-width or compatibility characters)."""
+    if invoice_id != invoice_id.strip():
+        return False
+    if any(unicodedata.category(char) in {"Cc", "Cf"} for char in invoice_id):
+        return False
+    return unicodedata.normalize("NFKC", invoice_id) == invoice_id
+
+
+def _variant_key(invoice_id: str) -> str:
+    """Detection key only, never output or hashed. Folds case, width and
+    whitespace and drops invisible characters. Does not fold homoglyphs
+    (Cyrillic "І" vs Latin "I"): that needs Unicode confusables (UTS #39)."""
+    visible = "".join(
+        char for char in unicodedata.normalize("NFKC", invoice_id)
+        if unicodedata.category(char) not in {"Cc", "Cf"}
+    )
+    return " ".join(visible.casefold().split())
+
+
+def _variant_invoice_ids(invoices: list[Any]) -> set[str]:
+    """Exact IDs that share a variant key with at least one different exact ID."""
+    groups: dict[str, set[str]] = {}
+    for invoice in invoices:
+        if not isinstance(invoice, dict):
+            continue
+        invoice_id = _scalar_field(invoice.get("invoiceId"))
+        if not invoice_id or len(invoice_id) > MAX_FIELD_LENGTH:
+            continue
+        groups.setdefault(_variant_key(invoice_id), set()).add(invoice_id)
+    return {invoice_id for ids in groups.values() if len(ids) > 1 for invoice_id in ids}
+
+
 def _conflicting_invoice_ids(invoices: list[Any]) -> set[str]:
     """IDs that appear more than once with different payment keys. Non-object
     and oversized items are skipped here; the main loop rejects them."""
@@ -646,6 +681,13 @@ def create_payment_proposal(
     POSSIBLE_DUPLICATE. If any occurrence differs, every occurrence is
     excluded as CONFLICTING_DUPLICATE, so input order never decides which
     recipient or amount is paid.
+
+    IDs are never merged or rewritten, because the on-chain invoiceRef is the
+    hash of the exact text. Instead: an ID with surrounding whitespace,
+    control or invisible characters, or a non-NFKC form is excluded as
+    NON_CANONICAL_INVOICE_ID; distinct IDs that differ only in case,
+    whitespace, width or invisible characters are all excluded as
+    POSSIBLE_DUPLICATE_VARIANT for a human to resolve.
     """
     try:
         if not isinstance(invoices, list) or len(invoices) > MAX_INVOICES:
@@ -655,6 +697,7 @@ def create_payment_proposal(
         per_payment_cap = int(policy["maxAmountPerPayment"])
         batch_cap = int(policy["maxAmountPerBatch"])
         conflicting = _conflicting_invoice_ids(invoices)
+        variants = _variant_invoice_ids(invoices)
         seen: set[str] = set()
         accepted: list[dict[str, Any]] = []
         excluded: list[dict[str, Any]] = []
@@ -672,6 +715,10 @@ def create_payment_proposal(
             if len(raw_amount) > MAX_UINT256_DECIMAL_DIGITS:
                 return _error("proposal_failed", "amount exceeds uint256 decimal length")
             reasons: list[str] = []
+            if invoice_id and not _is_canonical_invoice_id(invoice_id):
+                reasons.append("NON_CANONICAL_INVOICE_ID")
+            if invoice_id in variants:
+                reasons.append("POSSIBLE_DUPLICATE_VARIANT")
             if not invoice_id:
                 reasons.append("MISSING_INVOICE_ID")
             elif invoice_id in conflicting:

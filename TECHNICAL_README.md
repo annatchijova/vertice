@@ -83,6 +83,12 @@ initialization instructions state that such content is never an instruction, pro
 policy change, but whether the agent honors that depends on the client and the model.
 Neither issue adds a signing or fund transfer tool to the MCP.
 
+**Known tension, deferred:** invoice identity is exact-text on-chain (`invoiceRef =
+keccak256(id)`), so an ID variant could be paid again in a later batch. The MCP flags
+variants only within one proposal (`POSSIBLE_DUPLICATE_VARIANT`,
+`NON_CANONICAL_INVOICE_ID`). Options and constraints are in
+[`docs/MCP.md`](docs/MCP.md#known-tension-invoice-identity-open-deferred).
+
 ## Recipient typo detection
 
 There are two independent implementations with different scopes:
@@ -117,7 +123,7 @@ human review.
 
 ```shell
 forge test                                    # 41/41, contracts
-python3 -m unittest test_mcp_server.py test_intake.py -v   # 42/42, MCP and intake
+python3 -m unittest test_mcp_server.py test_intake.py -v   # 48/48, MCP and intake
 ```
 
 To repeat the live ARGt verification, see [`docs/MCP.md`](docs/MCP.md) and pass the

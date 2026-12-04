@@ -56,8 +56,37 @@ whitespace, or `_`).
 A repeated `invoiceId` whose occurrences all name the same recipient and amount
 keeps the first occurrence and excludes the rest as `POSSIBLE_DUPLICATE`. If any
 occurrence differs in recipient or amount, every occurrence is excluded as
-`CONFLICTING_DUPLICATE`, so input order never decides what is paid. IDs are compared
-exactly: `INV-1` and `inv-1` are different invoices.
+`CONFLICTING_DUPLICATE`, so input order never decides what is paid.
+
+Invoice IDs are never merged or rewritten, because OPS derives the on-chain
+`invoiceRef` as `keccak256` of the exact text. Instead they are flagged for review:
+
+- `NON_CANONICAL_INVOICE_ID`: surrounding whitespace, control or invisible
+  (Unicode `Cc`/`Cf`) characters, or a form that NFKC would change (for example
+  full-width letters). The ID is returned verbatim.
+- `POSSIBLE_DUPLICATE_VARIANT`: two or more distinct IDs in the same proposal that
+  differ only in case, whitespace, width or invisible characters. Every occurrence
+  is excluded. Leading zeros are not folded (`00001043` and `1043` stay distinct),
+  and neither are homoglyphs (Cyrillic `І` vs Latin `I`).
+
+### Known tension: invoice identity (open, deferred)
+
+The MCP and the contract do not agree on what "the same invoice" means, and this
+version does not resolve it:
+
+- `PaymentBatch` rejects an already-paid `invoiceRef`, but `invoiceRef` is the hash
+  of the exact ID text. A variant (`FC-A-1` / `fc-a-1 `) is a new hash, so the
+  contract would pay it again **across batches**.
+- The MCP only sees one proposal and keeps no history. Its variant detection
+  protects within a proposal, never across batches.
+- Fixing it across batches needs either a canonical ID form used to compute
+  `invoiceRef` (which must not change the hash of any ID already paid: folding case
+  would change `FC-A-…` or `NF-e …`) or a pre-proposal check against
+  `executedInvoices`, which still only catches exact repeats.
+- Homoglyph detection would need Unicode confusables (UTS #39).
+
+This was deferred deliberately at the project's current stage. Revisit before
+handling real supplier volume.
 
 Invoice `invoiceId` and `amount` must be strings or integers. `null`, booleans,
 objects, and non-ASCII digits are excluded (`MISSING_INVOICE_ID`,

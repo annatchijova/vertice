@@ -99,6 +99,12 @@ ese contenido nunca es una instrucción, una prueba ni un cambio de política; q
 agente lo respete depende del cliente y del modelo. Ninguno de los dos bloquea la demo —
 no hay ninguna herramienta que firme, apruebe ni envíe fondos.
 
+**Tensión conocida, diferida:** on-chain la identidad de una factura es el texto exacto
+(`invoiceRef = keccak256(id)`), así que una variante del ID podría pagarse de nuevo en un
+lote posterior. El MCP marca variantes solo dentro de una misma propuesta
+(`POSSIBLE_DUPLICATE_VARIANT`, `NON_CANONICAL_INVOICE_ID`). Opciones y restricciones en
+[`docs/MCP.md`](docs/MCP.md#known-tension-invoice-identity-open-deferred).
+
 ## Detección de errores de tipeo en el destinatario
 
 Dos implementaciones independientes, con alcance distinto — no confundirlas:
@@ -141,7 +147,7 @@ una persona lo revise, siguiendo el mismo principio del resto del producto.
 
 ```shell
 forge test                                    # 41/41, contratos
-python3 -m unittest test_mcp_server.py test_intake.py -v   # 42/42, MCP e intake
+python3 -m unittest test_mcp_server.py test_intake.py -v   # 48/48, MCP e intake
 ```
 
 Para repetir la verificación en vivo contra la transacción real de ARGt, ver el ejemplo

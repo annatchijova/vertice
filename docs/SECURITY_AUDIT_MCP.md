@@ -272,4 +272,17 @@ chose the recipient and amount. Now (option B): if occurrences differ in recipie
 amount, all are excluded as `CONFLICTING_DUPLICATE`; identical occurrences keep the
 previous behavior (first evaluated, rest `POSSIBLE_DUPLICATE`). Three of the four
 `DuplicateInvoiceTests` fail on the previous code; the identical-duplicate test passes
-there by design. Limitation: IDs compare exactly, without case or whitespace folding.
+there by design.
+
+### Invoice ID variants (decided 2026-12-04, option 4)
+
+IDs are flagged, never merged: `NON_CANONICAL_INVOICE_ID` (surrounding whitespace,
+`Cc`/`Cf` characters, non-NFKC form) and `POSSIBLE_DUPLICATE_VARIANT` (distinct IDs
+that fold to the same case/width/whitespace/invisible-free key; every occurrence
+excluded). Three of the six `InvoiceIdVariantTests` fail on the previous code; the
+other three pin what must not change: real invoice formats stay canonical, leading
+zeros are not folded, and homoglyphs are a documented limitation.
+
+**Open tension (deferred):** on-chain identity is the exact-text hash, and the MCP has
+no cross-batch memory, so a variant can still be paid again in a later batch. See
+`docs/MCP.md`, "Known tension: invoice identity".
