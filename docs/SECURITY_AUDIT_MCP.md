@@ -263,7 +263,7 @@ tests fail against the round 3 code.
 | R4-002 | Mitigation, MCP-006 still open | `contentTrust: UNTRUSTED_EXTERNAL_DATA` on every output carrying third-party content, plus server `instructions` stating the trust contract. A marker cannot force a model to comply; it makes the contract explicit to the client. |
 | R4-003 | CODE FACT + test | All 11 tools carry `readOnlyHint: true`, `destructiveHint: false`. Hints, not enforcement. |
 | R4-004 | CONFIRMED BY INDUCTION | PDF extraction read all pages before truncating. It now stops at the first page that exceeds `MAX_TEXT_CHARS`. While writing it, an off-by-one in the separator count could stop at exactly the limit and report `truncated: false` with unread text; caught and pinned by `test_pdf_text_exactly_at_limit_keeps_reading_and_reports_truncation`. Non-text stream expansion is still bounded only by pypdf (75 MB per stream) and `ulimit`. |
-| R4-005 | Measured | `mcp` 2.x renamed `FastMCP` to `MCPServer`. The server imports either; `requirements.txt` is now `mcp>=1.30,<3`. The suite (38 tests) and a real stdio round trip pass on 1.30.0 and 2.3.0. The bubblewrap launcher was not exercised: `bwrap` is absent in this environment. |
+| R4-005 | Measured | `mcp` 2.x renamed `FastMCP` to `MCPServer`. The server imports either; `requirements.txt` is now `mcp>=1.30,<3`. The suite (38 tests) and a real stdio round trip pass on 1.30.0 and 2.3.0. The bubblewrap launcher was not exercised in that environment (`bwrap` absent); it was verified separately on 2026-12-04 at merge time, see below. |
 
 ### Duplicate invoice IDs (decided 2026-12-04)
 
@@ -286,3 +286,22 @@ zeros are not folded, and homoglyphs are a documented limitation.
 **Open tension (deferred):** on-chain identity is the exact-text hash, and the MCP has
 no cross-batch memory, so a variant can still be paid again in a later batch. See
 `docs/MCP.md`, "Known tension: invoice identity".
+
+## Merge-time verification (2026-12-04)
+
+Run on the merge commit, not on the branch, in the maintainer's environment
+(`mcp` 1.30.0, `pypdf` 6.21.4). `bwrap` is present here at `/usr/bin/bwrap`.
+
+| Check | Result |
+|---|---|
+| `test_mcp_server` + `test_intake` | 48 tests, OK |
+| `scripts/run_mcp_sandboxed.sh` stdio round trip | `initialize` returns `instructions`; `tools/list` returns 11 tools, `readOnlyHint: true` on all 11; exit 0 |
+| `create_payment_proposal` with a conflicting repeated `invoiceId`, through the sandbox | both occurrences `EXCLUDED` with `CONFLICTING_DUPLICATE`, `accepted: []`, `execution: NO_TRANSACTION_SUBMITTED` |
+
+**Scope of this run:** it exercises the launcher and the tool surface on `mcp` 1.30.0
+only. The `mcp` 2.3.0 measurement in R4-005 stands as recorded there (38 tests, at the
+round 4 commit); it was not re-run on the 48-test suite. The `requirements.txt` floor
+is also stricter than this code requires: the server imports, delivers `instructions`
+and emits annotations on all 11 tools under `mcp` 1.27.1. Which release first provides
+`ToolAnnotations` and `@tool(annotations=...)` was not bisected, so the floor was left
+at `1.30` rather than lowered on a single data point.
