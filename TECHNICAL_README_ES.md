@@ -141,7 +141,7 @@ una persona lo revise, siguiendo el mismo principio del resto del producto.
 
 ```shell
 forge test                                    # 41/41, contratos
-python3 -m unittest test_mcp_server.py test_intake.py -v   # 38/38, MCP e intake
+python3 -m unittest test_mcp_server.py test_intake.py -v   # 42/42, MCP e intake
 ```
 
 Para repetir la verificación en vivo contra la transacción real de ARGt, ver el ejemplo

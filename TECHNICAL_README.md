@@ -117,7 +117,7 @@ human review.
 
 ```shell
 forge test                                    # 41/41, contracts
-python3 -m unittest test_mcp_server.py test_intake.py -v   # 38/38, MCP and intake
+python3 -m unittest test_mcp_server.py test_intake.py -v   # 42/42, MCP and intake
 ```
 
 To repeat the live ARGt verification, see [`docs/MCP.md`](docs/MCP.md) and pass the

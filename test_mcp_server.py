@@ -280,5 +280,50 @@ class Round4Tests(unittest.TestCase):
         self.assertIn(mcp_server.UNTRUSTED, mcp_server.mcp.instructions)
 
 
+class DuplicateInvoiceTests(unittest.TestCase):
+    """Option B (2026-12-04): conflicting duplicates exclude every occurrence;
+    identical duplicates keep the first and flag the rest."""
+
+    def propose(self, invoices):
+        with patch.dict("os.environ", {"VERTICE_POLICY_JSON": POLICY}):
+            return mcp_server.create_payment_proposal(invoices)
+
+    def test_identical_duplicates_keep_first_and_flag_the_rest(self):
+        result = self.propose([
+            {"invoiceId": "A", "recipient": RECIPIENT, "amount": "10"},
+            {"invoiceId": "A", "recipient": RECIPIENT, "amount": "010"},
+        ])
+        self.assertEqual([item["invoiceId"] for item in result["accepted"]], ["A"])
+        self.assertEqual(result["excluded"][0]["reasons"], ["POSSIBLE_DUPLICATE"])
+
+    def test_different_recipient_excludes_every_occurrence(self):
+        result = self.propose([
+            {"invoiceId": "A", "recipient": RECIPIENT, "amount": "10"},
+            {"invoiceId": "A", "recipient": OTHER_RECIPIENT, "amount": "10"},
+        ])
+        self.assertEqual(result["accepted"], [])
+        self.assertEqual(len(result["excluded"]), 2)
+        for item in result["excluded"]:
+            self.assertIn("CONFLICTING_DUPLICATE", item["reasons"])
+            self.assertNotIn("POSSIBLE_DUPLICATE", item["reasons"])
+
+    def test_different_amount_excludes_every_occurrence_regardless_of_order(self):
+        first = {"invoiceId": "A", "recipient": RECIPIENT, "amount": "10"}
+        second = {"invoiceId": "A", "recipient": RECIPIENT, "amount": "20"}
+        for order in ([first, second], [second, first]):
+            result = self.propose(order)
+            self.assertEqual(result["accepted"], [])
+            self.assertEqual(result["totalAmount"], "0")
+
+    def test_conflict_does_not_affect_other_invoices_or_batch_total(self):
+        result = self.propose([
+            {"invoiceId": "A", "recipient": RECIPIENT, "amount": "10"},
+            {"invoiceId": "B", "recipient": RECIPIENT, "amount": "7"},
+            {"invoiceId": "A", "recipient": RECIPIENT, "amount": "11"},
+        ])
+        self.assertEqual([item["invoiceId"] for item in result["accepted"]], ["B"])
+        self.assertEqual(result["totalAmount"], "7")
+
+
 if __name__ == "__main__":
     unittest.main()

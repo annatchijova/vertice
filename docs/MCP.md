@@ -53,6 +53,12 @@ omits fall back to `MAX_AMOUNT_PER_PAYMENT` / `MAX_AMOUNT_PER_BATCH`; every cap 
 be a non-negative JSON integer or ASCII decimal string (no floats, signs,
 whitespace, or `_`).
 
+A repeated `invoiceId` whose occurrences all name the same recipient and amount
+keeps the first occurrence and excludes the rest as `POSSIBLE_DUPLICATE`. If any
+occurrence differs in recipient or amount, every occurrence is excluded as
+`CONFLICTING_DUPLICATE`, so input order never decides what is paid. IDs are compared
+exactly: `INV-1` and `inv-1` are different invoices.
+
 Invoice `invoiceId` and `amount` must be strings or integers. `null`, booleans,
 objects, and non-ASCII digits are excluded (`MISSING_INVOICE_ID`,
 `INVALID_AMOUNT`) per invoice, without failing the rest of the batch.

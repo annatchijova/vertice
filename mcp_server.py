@@ -602,6 +602,31 @@ def _scalar_field(value: Any) -> str:
     return ""
 
 
+def _payment_key(invoice: dict[str, Any]) -> tuple[str, Any]:
+    """What an occurrence would pay: recipient (case-insensitive) and amount.
+    Valid amounts compare as integers ("010" and "10" are the same payment);
+    invalid ones compare as their raw text."""
+    recipient = _scalar_field(invoice.get("recipient")).lower()
+    raw_amount = _scalar_field(invoice.get("amount"))
+    amount: Any = int(raw_amount) if DECIMAL_RE.fullmatch(raw_amount) else ("raw", raw_amount)
+    return recipient, amount
+
+
+def _conflicting_invoice_ids(invoices: list[Any]) -> set[str]:
+    """IDs that appear more than once with different payment keys. Non-object
+    and oversized items are skipped here; the main loop rejects them."""
+    keys: dict[str, set[tuple[str, Any]]] = {}
+    for invoice in invoices:
+        if not isinstance(invoice, dict):
+            continue
+        invoice_id = _scalar_field(invoice.get("invoiceId"))
+        raw_amount = _scalar_field(invoice.get("amount"))
+        if not invoice_id or len(invoice_id) > MAX_FIELD_LENGTH or len(raw_amount) > MAX_UINT256_DECIMAL_DIGITS:
+            continue
+        keys.setdefault(invoice_id, set()).add(_payment_key(invoice))
+    return {invoice_id for invoice_id, variants in keys.items() if len(variants) > 1}
+
+
 @mcp.tool(annotations=LOCAL)
 def create_payment_proposal(
     invoices: list[dict[str, Any]], currency: str = DEFAULT_CURRENCY
@@ -615,6 +640,12 @@ def create_payment_proposal(
     1-2 characters is excluded as POSSIBLE_TYPO (with a `typoSuggestion`
     field naming the likely intended address) instead of the generic
     RECIPIENT_NOT_APPROVED — never auto-corrected, always still excluded.
+
+    Repeated invoiceId: if every occurrence names the same recipient and
+    amount, the first is evaluated normally and the rest are
+    POSSIBLE_DUPLICATE. If any occurrence differs, every occurrence is
+    excluded as CONFLICTING_DUPLICATE, so input order never decides which
+    recipient or amount is paid.
     """
     try:
         if not isinstance(invoices, list) or len(invoices) > MAX_INVOICES:
@@ -623,6 +654,7 @@ def create_payment_proposal(
         approved = set(policy.get("approvedRecipients", []))
         per_payment_cap = int(policy["maxAmountPerPayment"])
         batch_cap = int(policy["maxAmountPerBatch"])
+        conflicting = _conflicting_invoice_ids(invoices)
         seen: set[str] = set()
         accepted: list[dict[str, Any]] = []
         excluded: list[dict[str, Any]] = []
@@ -642,6 +674,8 @@ def create_payment_proposal(
             reasons: list[str] = []
             if not invoice_id:
                 reasons.append("MISSING_INVOICE_ID")
+            elif invoice_id in conflicting:
+                reasons.append("CONFLICTING_DUPLICATE")
             elif invoice_id in seen:
                 reasons.append("POSSIBLE_DUPLICATE")
             seen.add(invoice_id)
