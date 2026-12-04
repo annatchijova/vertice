@@ -220,3 +220,34 @@ uid=65534, /home empty, .git absent, .env absent, /app writable=false
 
 The remaining network limitation is intentional and documented. A host firewall or RPC
 proxy is required if the deployment needs destination-level egress control.
+
+## Red team round 3 — tool input and output boundaries
+
+**Date:** 2026-12-04. **Base:** `main` at `d86299d`. **Method:** abductive hypothesis,
+in-memory induction against the live code, then a regression test per finding. Each
+new test was run against the unpatched code: 14 of 15 failed there, the remaining one
+(`test_integer_amount_and_id_are_still_accepted`) is a compatibility guard by design.
+
+| ID | Severity | Level | Finding | Fix |
+|---|---|---|---|---|
+| R3-001 | Medium | CONFIRMED BY INDUCTION | A policy that pins `token`/`paymentBatch` (shared across currencies) made a `BRAt` proposal and `get_business_policy("BRAt")` report the ARGt token. | Pinned values must equal the requested currency's configuration, else `invalid_policy`. |
+| R3-002 | Medium | CONFIRMED BY INDUCTION | `get_chain_status` returned the full `ARBITRUM_RPC_URL` to the model, including any API key in path, query or userinfo. | `rpcUrl` is scheme and host only. |
+| R3-003 | Low/Medium | CONFIRMED BY INDUCTION | `invoiceId: null` became the string `"None"` and the invoice was `READY`. | Only strings and non-bool integers are fields; anything else is `MISSING_INVOICE_ID` / `INVALID_AMOUNT`. |
+| R3-004 | Low/Medium | CONFIRMED BY INDUCTION | `str.isdigit()` accepted Unicode digits: `"١٠٠"` was `READY` with a non-ASCII amount echoed back; `"²"` made `int()` raise and failed the whole batch. | ASCII `[0-9]+` in proposals and `verify_payment`. |
+| R3-005 | Low | CONFIRMED BY INDUCTION | A custom policy without caps failed with `KeyError` instead of using the documented defaults; caps accepted `int()`-coercible forms (`" 1_000 "`, floats). | Defaults applied; caps must be exact base-unit integers. |
+| R3-006 | Low | CONFIRMED BY INDUCTION | `policy.chainId` could be any integer and was echoed in the proposal. | Must equal 42161. |
+| R3-007 | Low | CONFIRMED BY INDUCTION | `ARBITRUM_RPC_URL=file://…` pointing at a JSON-RPC-shaped file was accepted as the chain. Requires control of the environment. | Only `http`/`https`. |
+| R3-008 | Low | CONFIRMED BY INDUCTION | A non-object RPC body or receipt raised `AttributeError`, escaping the structured `{ok: false}` contract. | Shape check in `_rpc`; `AttributeError` handled in receipt tools. |
+| R3-009 | Low/Medium | CONFIRMED BY INDUCTION | An attacker-sent mail with an unknown charset (body, or a double-encoded subject) raised `LookupError`, unhandled, so one message broke `read_mail_message` / `list_mail_messages` and `.eml` upload. | UTF-8 with replacement plus `charsetFallback: true`; raw header returned. |
+| R3-010 | Low | CODE FACT | The sandbox launcher did not forward `BRAT_*` variables, so BRAt overrides were silently ignored inside the sandbox. | Added to the allowlist. |
+
+### Not changed, recorded
+
+- A duplicated `invoiceId` keeps the first occurrence `READY` and excludes the later
+  ones; which recipient wins depends on input order. Excluding every occurrence would
+  fail closed, but changes the proposal contract.
+- `verify_payment` does not check that the receipt's `transactionHash` equals the
+  requested one; a lying RPC is already outside what this verifier can detect alone.
+- pypdf decompression inside a 2 MB, 30-page PDF is bounded by pypdf's own limits and
+  the launcher's `ulimit`, not by this code. Text is truncated only after extraction.
+- MCP-006 (no untrusted-data marker on `list_invoices` output) remains open.

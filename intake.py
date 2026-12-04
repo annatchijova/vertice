@@ -20,7 +20,26 @@ MAIL_FETCH_BYTES = MAX_DOCUMENT_BYTES + 1
 
 
 def _decode_header(value: str | None) -> str:
-    return str(make_header(decode_header(value or "")))[:500]
+    try:
+        return str(make_header(decode_header(value or "")))[:500]
+    except (LookupError, UnicodeError):
+        # Unknown or lying charset in an RFC 2047 word: return the raw header
+        # instead of failing the whole listing on one attacker-chosen label.
+        return str(value or "")[:500]
+
+
+def _part_text(part) -> tuple[str, bool]:
+    """Text of a MIME part and whether its declared charset was unusable.
+
+    An unknown charset (LookupError) used to escape every handler, so one
+    crafted message broke list/read for the whole INBOX. The fallback decodes
+    the raw bytes as UTF-8 with replacement and reports that it did.
+    """
+    try:
+        return str(part.get_content()), False
+    except (LookupError, UnicodeError):
+        payload = part.get_payload(decode=True) or b""
+        return payload.decode("utf-8", errors="replace"), True
 
 
 def extract_document(filename: str, content_base64: str) -> dict:
@@ -36,13 +55,16 @@ def extract_document(filename: str, content_base64: str) -> dict:
     if len(raw) > MAX_DOCUMENT_BYTES:
         raise ValueError("document exceeds the size limit")
     suffix = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    charset_fallback = False
     if suffix in {"txt", "csv", "json", "xml", "eml"}:
         if suffix == "eml":
             message = BytesParser(policy=policy.default).parsebytes(raw)
             pieces = []
             for part in message.walk():
                 if part.get_content_type() == "text/plain" and part.get_content_disposition() != "attachment":
-                    pieces.append(part.get_content())
+                    text, lossy = _part_text(part)
+                    pieces.append(text)
+                    charset_fallback = charset_fallback or lossy
             extracted = "\n".join(pieces)
         else:
             extracted = raw.decode("utf-8-sig")
@@ -63,12 +85,15 @@ def extract_document(filename: str, content_base64: str) -> dict:
             raise ValueError("PDF cannot be read") from exc
     else:
         raise ValueError("unsupported document type; use PDF, TXT, CSV, JSON, XML, or EML")
-    return {
+    result = {
         "ok": True, "filename": filename, "sha256": hashlib.sha256(raw).hexdigest(),
         "bytes": len(raw), "text": extracted[:MAX_TEXT_CHARS],
         "truncated": len(extracted) > MAX_TEXT_CHARS,
         "status": "EXTRACTED_UNVERIFIED" if extracted else "NO_EXTRACTABLE_TEXT",
     }
+    if charset_fallback:
+        result["charsetFallback"] = True
+    return result
 
 
 def _mail_config() -> tuple[str, str, str]:
@@ -115,7 +140,10 @@ def _summary(uid: str, raw: bytes, include_body: bool) -> dict:
                                                 "contentType": part.get_content_type(),
                                                 "bytes": len(part.get_payload(decode=True) or b"")})
             elif part.get_content_type() == "text/plain":
-                bodies.append(str(part.get_content()))
+                text, lossy = _part_text(part)
+                bodies.append(text)
+                if lossy:
+                    result["charsetFallback"] = True
         body = "\n".join(bodies)
         result["text"] = body[:MAX_TEXT_CHARS]
         result["truncated"] = len(body) > MAX_TEXT_CHARS

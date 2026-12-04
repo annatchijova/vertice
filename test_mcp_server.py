@@ -122,5 +122,108 @@ class McpSecurityTests(unittest.TestCase):
         self.assertNotIn("typoSuggestion", excluded)
 
 
+POLICY = json.dumps({
+    "approvedRecipients": [RECIPIENT],
+    "maxAmountPerPayment": "1000",
+    "maxAmountPerBatch": "5000",
+})
+
+
+class ProposalBoundaryTests(unittest.TestCase):
+    """Round 3 red team (2026-12-04): each test pins one confirmed defect."""
+
+    def propose(self, invoices, policy=POLICY, currency="ARGt"):
+        with patch.dict("os.environ", {"VERTICE_POLICY_JSON": policy}):
+            return mcp_server.create_payment_proposal(invoices, currency=currency)
+
+    def test_null_invoice_id_is_missing_not_the_string_none(self):
+        result = self.propose([{"invoiceId": None, "recipient": RECIPIENT, "amount": "10"}])
+        self.assertEqual(result["accepted"], [])
+        self.assertIn("MISSING_INVOICE_ID", result["excluded"][0]["reasons"])
+
+    def test_non_scalar_fields_are_not_stringified(self):
+        result = self.propose([{"invoiceId": {"x": 1}, "recipient": RECIPIENT, "amount": True}])
+        reasons = result["excluded"][0]["reasons"]
+        self.assertIn("MISSING_INVOICE_ID", reasons)
+        self.assertIn("INVALID_AMOUNT", reasons)
+
+    def test_integer_amount_and_id_are_still_accepted(self):
+        result = self.propose([{"invoiceId": 7, "recipient": RECIPIENT, "amount": 10}])
+        self.assertEqual(result["accepted"][0]["amount"], "10")
+
+    def test_unicode_digit_amount_is_excluded(self):
+        result = self.propose([{"invoiceId": "A", "recipient": RECIPIENT, "amount": "\u0661\u0660\u0660"}])
+        self.assertEqual(result["accepted"], [])
+        self.assertIn("INVALID_AMOUNT", result["excluded"][0]["reasons"])
+
+    def test_one_unparseable_amount_does_not_fail_the_batch(self):
+        result = self.propose([
+            {"invoiceId": "OK", "recipient": RECIPIENT, "amount": "10"},
+            {"invoiceId": "BAD", "recipient": RECIPIENT, "amount": "\u00b2"},
+        ])
+        self.assertTrue(result["ok"])
+        self.assertEqual([item["invoiceId"] for item in result["accepted"]], ["OK"])
+
+    def test_policy_pinned_to_other_currency_token_is_refused(self):
+        policy = json.dumps({**json.loads(POLICY), "token": mcp_server.ARGT_ADDRESS})
+        result = self.propose([{"invoiceId": "A", "recipient": RECIPIENT, "amount": "10"}], policy, "BRAt")
+        self.assertFalse(result["ok"])
+        with patch.dict("os.environ", {"VERTICE_POLICY_JSON": policy}):
+            self.assertFalse(mcp_server.get_business_policy("BRAt")["ok"])
+            self.assertTrue(mcp_server.get_business_policy("ARGt")["ok"])
+
+    def test_policy_chain_id_other_than_arbitrum_is_refused(self):
+        policy = json.dumps({**json.loads(POLICY), "chainId": 1})
+        self.assertFalse(self.propose([], policy)["ok"])
+
+    def test_custom_policy_without_caps_uses_default_caps(self):
+        policy = json.dumps({"approvedRecipients": [RECIPIENT]})
+        result = self.propose([{"invoiceId": "A", "recipient": RECIPIENT, "amount": "10"}], policy)
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["accepted"]), 1)
+
+    def test_coercible_but_non_canonical_cap_is_refused(self):
+        for cap in (" 1_000 ", 1000.0, -1, "1e3"):
+            policy = json.dumps({**json.loads(POLICY), "maxAmountPerPayment": cap})
+            self.assertFalse(self.propose([], policy)["ok"], cap)
+
+
+class RpcBoundaryTests(unittest.TestCase):
+    def test_rpc_url_credentials_never_reach_tool_output(self):
+        url = "https://user:pw@arb.example:8443/v2/SECRETKEY?token=SECRET2"
+        with patch.object(mcp_server, "RPC_URL", url), patch.object(mcp_server, "_rpc", side_effect=RuntimeError("down")):
+            result = mcp_server.get_chain_status()
+        self.assertEqual(result["rpcUrl"], "https://arb.example:8443")
+        self.assertNotIn("SECRET", str(result))
+        self.assertNotIn("pw", str(result))
+
+    def test_non_http_rpc_scheme_is_refused(self):
+        # urllib serves file:// URLs: a local file holding a JSON-RPC answer
+        # was accepted as the chain before the scheme check.
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as fake_chain:
+            json.dump({"jsonrpc": "2.0", "id": 1, "result": "0xa4b1"}, fake_chain)
+            fake_chain.flush()
+            with patch.object(mcp_server, "RPC_URL", "file://" + fake_chain.name):
+                result = mcp_server.get_chain_status()
+        self.assertFalse(result["ok"])
+
+    def test_malformed_receipt_shape_is_a_structured_error(self):
+        def rpc(method, _params):
+            return {"eth_chainId": "0xa4b1", "eth_blockNumber": "0x200", "eth_getTransactionReceipt": [1]}[method]
+
+        with patch.object(mcp_server, "_rpc", side_effect=rpc):
+            verified = mcp_server.verify_payment(TX_HASH, RECIPIENT, "500", INVOICE_REF, RUN_ID)
+            status = mcp_server.read_payment_status(TX_HASH)
+        self.assertFalse(verified["ok"])
+        self.assertFalse(status["ok"])
+
+    def test_unicode_digit_claimed_amount_is_rejected_before_rpc(self):
+        with patch.object(mcp_server, "_rpc", side_effect=AssertionError("RPC must not be reached")):
+            result = mcp_server.verify_payment(TX_HASH, RECIPIENT, "\u0665\u0660\u0660", INVOICE_REF, RUN_ID)
+        self.assertEqual(result["error"], "verification_failed")
+        self.assertIn("amount", result["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -96,5 +96,38 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(result["messages"], [{"uid": "42", "status": "TOO_LARGE"}])
 
 
+BOGUS_CHARSET_MAIL = (
+    # The subject is double-encoded: the email package decodes the outer
+    # UTF-8 word and _decode_header then meets the inner x-bogus word.
+    b"From: a@example.com\r\nSubject: =?utf-8?q?=3D=3Fx-bogus=3Fq=3Fabc=3F=3D?=\r\n"
+    b"Content-Type: text/plain; charset=x-bogus\r\n\r\nhola"
+)
+
+
+class CharsetTests(unittest.TestCase):
+    """Round 3 red team (2026-12-04): an unknown charset raised LookupError,
+    which no handler caught."""
+
+    def test_eml_with_unknown_charset_is_extracted_with_flag(self):
+        result = mcp_server.upload_document("a.eml", base64.b64encode(BOGUS_CHARSET_MAIL).decode())
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["text"], "hola")
+        self.assertTrue(result["charsetFallback"])
+
+    def test_mail_with_unknown_charset_does_not_break_reading(self):
+        class Connection:
+            def uid(self, *_):
+                return "OK", [(b"1", BOGUS_CHARSET_MAIL)]
+            def logout(self):
+                pass
+        with patch.object(intake, "_connect", return_value=Connection()):
+            result = mcp_server.read_mail_message("1")
+        self.assertTrue(result["ok"])
+        message = result["messages"][0]
+        self.assertEqual(message["text"], "hola")
+        self.assertTrue(message["charsetFallback"])
+        self.assertEqual(message["subject"], "=?x-bogus?q?abc?=")
+
+
 if __name__ == "__main__":
     unittest.main()

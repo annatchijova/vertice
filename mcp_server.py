@@ -13,6 +13,7 @@ import imaplib
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -86,6 +87,10 @@ def _currency(symbol: str) -> dict[str, str]:
 
 
 ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
+# ASCII only: str.isdigit() also accepts Unicode digits ("١٠٠", "²"), which
+# either int() rejects (crashing the whole batch) or silently converts while
+# the original non-ASCII string is echoed back as the amount.
+DECIMAL_RE = re.compile(r"[0-9]+", re.ASCII)
 HASH_RE = re.compile(r"^0x[a-fA-F0-9]{64}$")
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 PAYMENT_EXECUTED_TOPIC = "0xfa59547ec40fa46063982f8fc7bc22012824f80185f15b2aec111c6b2fb7bf81"
@@ -113,7 +118,19 @@ def _quantity(value: str, name: str) -> int:
     return int(value, 16)
 
 
+def _redacted_rpc_url() -> str:
+    """Scheme and host only: provider URLs often embed an API key in the path,
+    query, or userinfo, and tool output reaches the model context."""
+    parts = urllib.parse.urlsplit(RPC_URL)
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return f"{parts.scheme}://{host}" if parts.scheme and host else "<invalid>"
+
+
 def _rpc(method: str, params: list[Any]) -> Any:
+    if urllib.parse.urlsplit(RPC_URL).scheme not in {"https", "http"}:
+        raise RuntimeError("ARBITRUM_RPC_URL must use http or https")
     payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     request = urllib.request.Request(
         RPC_URL,
@@ -137,6 +154,8 @@ def _rpc(method: str, params: list[Any]) -> Any:
             body = json.loads(raw_body.decode("utf-8"))
     except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"RPC unavailable: {exc}") from exc
+    if not isinstance(body, dict):
+        raise RuntimeError("RPC response is not a JSON-RPC object")
     if body.get("error"):
         raise RuntimeError(f"RPC error: {body['error']}")
     return body.get("result")
@@ -179,8 +198,21 @@ def _typo_match(recipient: str, approved: set[str]) -> dict[str, Any] | None:
     return None
 
 
+def _cap(value: Any, name: str) -> str:
+    """Caps are exact base-unit integers: a non-negative JSON integer or an
+    ASCII decimal string. Floats, booleans and int()-tolerated forms such as
+    " 1_000 " are rejected rather than coerced."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return str(value)
+    if isinstance(value, str) and len(value) <= MAX_UINT256_DECIMAL_DIGITS and DECIMAL_RE.fullmatch(value):
+        return value
+    raise ValueError(f"{name} must be a non-negative integer in base units")
+
+
 def _load_policy(currency: str = DEFAULT_CURRENCY) -> dict[str, Any]:
     entry = _currency(currency)
+    default_per_payment = os.environ.get("MAX_AMOUNT_PER_PAYMENT", "10000000000000000000000")
+    default_per_batch = os.environ.get("MAX_AMOUNT_PER_BATCH", "50000000000000000000000")
     raw = os.environ.get("VERTICE_POLICY_JSON", "")
     if len(raw.encode("utf-8")) > MAX_POLICY_BYTES:
         raise ValueError("VERTICE_POLICY_JSON exceeds the size limit")
@@ -191,8 +223,8 @@ def _load_policy(currency: str = DEFAULT_CURRENCY) -> dict[str, Any]:
             "token": entry["token"],
             "paymentBatch": entry["paymentBatch"],
             "decimals": 18,
-            "maxAmountPerPayment": os.environ.get("MAX_AMOUNT_PER_PAYMENT", "10000000000000000000000"),
-            "maxAmountPerBatch": os.environ.get("MAX_AMOUNT_PER_BATCH", "50000000000000000000000"),
+            "maxAmountPerPayment": _cap(default_per_payment, "MAX_AMOUNT_PER_PAYMENT"),
+            "maxAmountPerBatch": _cap(default_per_batch, "MAX_AMOUNT_PER_BATCH"),
             "approvedRecipients": [],
             "automaticExecutionThreshold": "0",
             "approvalRequiredAbove": "0",
@@ -201,10 +233,23 @@ def _load_policy(currency: str = DEFAULT_CURRENCY) -> dict[str, Any]:
     if not isinstance(policy, dict):
         raise ValueError("VERTICE_POLICY_JSON must contain an object")
     policy["currency"] = currency
-    policy["chainId"] = int(policy.get("chainId", CHAIN_ID))
-    policy["token"] = _require_address(policy.get("token", entry["token"]), "policy.token")
-    policy["paymentBatch"] = _require_address(
-        policy.get("paymentBatch", entry["paymentBatch"]), "policy.paymentBatch"
+    # One VERTICE_POLICY_JSON is shared by every currency. A pinned chainId,
+    # token or paymentBatch that disagrees with the requested currency's
+    # configuration is refused, never reported: otherwise a policy written
+    # for ARGt makes a BRAt proposal name the ARGt token.
+    if policy.get("chainId", CHAIN_ID) != CHAIN_ID:
+        raise ValueError(f"policy.chainId must be {CHAIN_ID}")
+    policy["chainId"] = CHAIN_ID
+    for key in ("token", "paymentBatch"):
+        pinned = _require_address(policy.get(key, entry[key]), f"policy.{key}")
+        if pinned != entry[key]:
+            raise ValueError(f"policy.{key} does not match the configured {currency} {key}")
+        policy[key] = pinned
+    policy["maxAmountPerPayment"] = _cap(
+        policy.get("maxAmountPerPayment", default_per_payment), "policy.maxAmountPerPayment"
+    )
+    policy["maxAmountPerBatch"] = _cap(
+        policy.get("maxAmountPerBatch", default_per_batch), "policy.maxAmountPerBatch"
     )
     recipients = policy.get("approvedRecipients", [])
     if not isinstance(recipients, list):
@@ -221,9 +266,9 @@ def get_chain_status() -> dict[str, Any]:
     try:
         chain_id = _quantity(_rpc("eth_chainId", []), "chainId")
         block_number = _quantity(_rpc("eth_blockNumber", []), "blockNumber")
-        return {"ok": True, "chainId": chain_id, "blockNumber": block_number, "rpcUrl": RPC_URL}
+        return {"ok": True, "chainId": chain_id, "blockNumber": block_number, "rpcUrl": _redacted_rpc_url()}
     except (RuntimeError, ValueError) as exc:
-        return _error("rpc_unavailable", str(exc), rpcUrl=RPC_URL)
+        return _error("rpc_unavailable", str(exc), rpcUrl=_redacted_rpc_url())
 
 
 @mcp.tool()
@@ -295,7 +340,7 @@ def read_payment_status(transaction_hash: str) -> dict[str, Any]:
             "gasUsed": _quantity(receipt["gasUsed"], "gasUsed"),
             "logCount": len(receipt.get("logs", [])),
         }
-    except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return _error("invalid_receipt", str(exc))
 
 
@@ -334,7 +379,7 @@ def verify_payment(
         if (
             not isinstance(amount, str)
             or len(amount) > MAX_UINT256_DECIMAL_DIGITS
-            or not amount.isdigit()
+            or not DECIMAL_RE.fullmatch(amount)
             or int(amount) <= 0
         ):
             raise ValueError("amount must be a positive integer string in base units")
@@ -444,7 +489,7 @@ def verify_payment(
             "transfer": transfer,
             "paymentExecuted": payment,
         }
-    except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return _error("verification_failed", str(exc))
 
 
@@ -473,7 +518,7 @@ def list_mail_messages(limit: int = 10) -> dict[str, Any]:
     """List recent messages from a configured read-only IMAP INBOX."""
     try:
         return read_mail(limit=limit)
-    except (ValueError, RuntimeError, OSError, imaplib.IMAP4.error) as exc:
+    except (ValueError, LookupError, RuntimeError, OSError, imaplib.IMAP4.error) as exc:
         return _error("mail_unavailable", type(exc).__name__)
 
 
@@ -482,7 +527,7 @@ def read_mail_message(uid: str) -> dict[str, Any]:
     """Read one IMAP UID, including plain text and attachment metadata."""
     try:
         return read_mail(uid=uid)
-    except (ValueError, RuntimeError, OSError, imaplib.IMAP4.error) as exc:
+    except (ValueError, LookupError, RuntimeError, OSError, imaplib.IMAP4.error) as exc:
         return _error("mail_unavailable", type(exc).__name__)
 
 
@@ -491,7 +536,7 @@ def extract_mail_attachment(uid: str, filename: str) -> dict[str, Any]:
     """Extract a supported attachment; its contents remain unverified input."""
     try:
         return read_mail_attachment(uid, filename)
-    except (ValueError, RuntimeError, OSError, imaplib.IMAP4.error) as exc:
+    except (ValueError, LookupError, RuntimeError, OSError, imaplib.IMAP4.error) as exc:
         return _error("attachment_unavailable", str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
 
 
@@ -500,8 +545,16 @@ def upload_document(filename: str, content_base64: str) -> dict[str, Any]:
     """Accept a bounded document through MCP and return extracted text, without storage."""
     try:
         return extract_document(filename, content_base64)
-    except (ValueError, UnicodeError) as exc:
+    except (ValueError, LookupError) as exc:
         return _error("invalid_document", str(exc))
+
+
+def _scalar_field(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return ""
 
 
 @mcp.tool()
@@ -532,9 +585,11 @@ def create_payment_proposal(
         for invoice in invoices:
             if not isinstance(invoice, dict):
                 return _error("proposal_failed", "each invoice must be an object")
-            invoice_id = str(invoice.get("invoiceId", ""))
-            recipient = str(invoice.get("recipient", "")).lower()
-            raw_amount = str(invoice.get("amount", ""))
+            # str(None) == "None" used to pass the MISSING_INVOICE_ID check.
+            # Only strings and (non-bool) integers are identifiers/amounts.
+            invoice_id = _scalar_field(invoice.get("invoiceId"))
+            recipient = _scalar_field(invoice.get("recipient")).lower()
+            raw_amount = _scalar_field(invoice.get("amount"))
             if len(invoice_id) > MAX_FIELD_LENGTH or len(recipient) > MAX_FIELD_LENGTH:
                 return _error("proposal_failed", "invoice field exceeds the length limit")
             if len(raw_amount) > MAX_UINT256_DECIMAL_DIGITS:
@@ -542,7 +597,7 @@ def create_payment_proposal(
             reasons: list[str] = []
             if not invoice_id:
                 reasons.append("MISSING_INVOICE_ID")
-            if invoice_id in seen:
+            elif invoice_id in seen:
                 reasons.append("POSSIBLE_DUPLICATE")
             seen.add(invoice_id)
             typo: dict[str, Any] | None = None
@@ -551,9 +606,10 @@ def create_payment_proposal(
             elif recipient not in approved:
                 typo = _typo_match(recipient, approved)
                 reasons.append("POSSIBLE_TYPO" if typo else "RECIPIENT_NOT_APPROVED")
-            if not raw_amount.isdigit() or int(raw_amount) <= 0:
+            valid_amount = bool(DECIMAL_RE.fullmatch(raw_amount))
+            if not valid_amount or int(raw_amount) <= 0:
                 reasons.append("INVALID_AMOUNT")
-            amount = int(raw_amount) if raw_amount.isdigit() else 0
+            amount = int(raw_amount) if valid_amount else 0
             if amount > per_payment_cap:
                 reasons.append("EXCEEDS_PER_PAYMENT_CAP")
             if total + amount > batch_cap:

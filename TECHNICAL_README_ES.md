@@ -68,7 +68,12 @@ Puntos que no están en esos documentos:
   archivo.
 - `VERTICE_POLICY_JSON` (topes, destinatarios aprobados) hoy es **una sola política
   compartida entre todas las monedas configuradas**. Si un negocio necesita topes
-  distintos por país/proveedor, eso es trabajo pendiente, no algo ya resuelto.
+  distintos por país/proveedor, eso es trabajo pendiente, no algo ya resuelto. Por ser
+  compartida, un `chainId`, `token` o `paymentBatch` fijado en ella tiene que coincidir
+  con la configuración de la moneda pedida; si no coincide, devuelve `invalid_policy` en
+  vez de una propuesta con el token equivocado. Los topes ausentes toman
+  `MAX_AMOUNT_PER_PAYMENT` / `MAX_AMOUNT_PER_BATCH` y deben ser enteros exactos en
+  unidades base.
 
 ## Red-team y hardening del MCP
 
@@ -81,7 +86,10 @@ un lote con pares `(PaymentExecuted, Transfer)` ambiguos en vez de quedarse con 
 `PaymentBatch` configurado. Límites de tamaño de entrada (`MAX_INVOICES`,
 `MAX_FIELD_LENGTH`, `MAX_RPC_RESPONSE_BYTES`, etc.) acotan disponibilidad. El proceso
 puede correr aislado con `scripts/run_mcp_sandboxed.sh` (bubblewrap, fail-closed: sin
-`bwrap` instalado, no arranca).
+`bwrap` instalado, no arranca). La ronda 3 (2026-12-04) agregó montos solo con dígitos
+ASCII, ningún `invoiceId` convertido en `"None"`, consistencia de la política por moneda,
+`rpcUrl` redactado, esquema RPC limitado a http(s), errores estructurados ante receipts
+malformados y correo con charset desconocido sin romper la lectura del INBOX.
 
 **Abierto, sin corregir:** el MCP no implementa aislamiento de sistema operativo por sí
 mismo fuera de ese script opcional (MCP-001 en el audit); el contenido de una factura
@@ -131,7 +139,7 @@ una persona lo revise, siguiendo el mismo principio del resto del producto.
 
 ```shell
 forge test                                    # 41/41, contratos
-python3 -m unittest test_mcp_server.py -v     # 4/4, MCP
+python3 -m unittest test_mcp_server.py test_intake.py -v   # 30/30, MCP e intake
 ```
 
 Para repetir la verificación en vivo contra la transacción real de ARGt, ver el ejemplo

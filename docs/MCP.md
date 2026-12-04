@@ -36,7 +36,16 @@ adding one entry to the `CURRENCIES` dict in `mcp_server.py` (token + PaymentBat
 + receipt registry addresses) — the tool logic itself does not change per
 currency. `VERTICE_POLICY_JSON`'s caps and approved recipients are currently
 shared across every currency; per-currency policy would be the next step if a
-business needs different limits per supplier country.
+business needs different limits per supplier country. Because the policy is
+shared, any `chainId`, `token`, or `paymentBatch` it pins must equal the requested
+currency's configured value, otherwise the tool returns `invalid_policy`. Caps it
+omits fall back to `MAX_AMOUNT_PER_PAYMENT` / `MAX_AMOUNT_PER_BATCH`; every cap must
+be a non-negative JSON integer or ASCII decimal string (no floats, signs,
+whitespace, or `_`).
+
+Invoice `invoiceId` and `amount` must be strings or integers. `null`, booleans,
+objects, and non-ASCII digits are excluded (`MISSING_INVOICE_ID`,
+`INVALID_AMOUNT`) per invoice, without failing the rest of the batch.
 
 `create_payment_proposal` excludes an unapproved recipient as `POSSIBLE_TYPO` (with a
 `typoSuggestion` field) instead of the generic `RECIPIENT_NOT_APPROVED` when it differs
@@ -76,11 +85,16 @@ narrowest available access and keep its password outside the repository.
 To provide a document directly to the MCP, call `upload_document` with a basename
 and its base64 bytes. Supported formats are PDF, TXT, CSV, JSON, XML, and EML.
 The tool returns a SHA-256 digest, at most 20,000 characters of extracted text,
-and a status of `EXTRACTED_UNVERIFIED` or `NO_EXTRACTABLE_TEXT`. Files are limited
+and a status of `EXTRACTED_UNVERIFIED` or `NO_EXTRACTABLE_TEXT`. A part whose
+declared charset is unknown is decoded as UTF-8 with replacement and the result
+carries `charsetFallback: true`. Files are limited
 to 2 MB; PDFs to 30 pages. Scanned PDFs without a text layer need OCR upstream.
 This tool extracts for review and does not store a document or add an invoice to
 the payment queue. An agent can inspect the extracted text and explicitly pass
 reviewed invoice fields to `create_payment_proposal`.
+
+`get_chain_status` reports `rpcUrl` as scheme and host only, because provider URLs
+often carry an API key; `ARBITRUM_RPC_URL` must use `http` or `https`.
 
 `verify_payment` checks `eth_chainId` on every call, requires the configured minimum
 confirmations, and rejects an ambiguous batch instead of selecting the last event. The

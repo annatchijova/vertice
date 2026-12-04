@@ -52,7 +52,11 @@ The tool and pattern inventory is in [`docs/TOOLS.md`](docs/TOOLS.md).
   optional `currency` parameter, defaulting to `ARGt`. Adding a currency is an entry in
   `CURRENCIES`; the rest of the file has no per-currency conditional logic.
 - `VERTICE_POLICY_JSON` is currently one policy shared by all configured currencies.
-  Different caps by country or supplier are not implemented.
+  Different caps by country or supplier are not implemented. Because it is shared, a
+  `chainId`, `token`, or `paymentBatch` pinned in it must match the requested currency's
+  configuration; a mismatch returns `invalid_policy` instead of a proposal naming the
+  wrong token. Caps omitted from it fall back to `MAX_AMOUNT_PER_PAYMENT` /
+  `MAX_AMOUNT_PER_BATCH`, and must be exact base-unit integers.
 
 ## Red-team and MCP hardening
 
@@ -64,7 +68,10 @@ The complete adversarial audit and applied remediations are in
 - rejecting ambiguous `(PaymentExecuted, Transfer)` pairs instead of selecting the last event;
 - requiring the transaction to target the configured `PaymentBatch`;
 - bounding input and RPC response sizes with limits such as `MAX_INVOICES`,
-  `MAX_FIELD_LENGTH`, and `MAX_RPC_RESPONSE_BYTES`.
+  `MAX_FIELD_LENGTH`, and `MAX_RPC_RESPONSE_BYTES`;
+- round 3 (2026-12-04): ASCII-only amounts, no `"None"` invoice IDs, per-currency policy
+  consistency, a redacted `rpcUrl`, an http(s)-only RPC scheme, structured errors for
+  malformed receipts, and unknown-charset mail handled without breaking the INBOX.
 
 The process can run through `scripts/run_mcp_sandboxed.sh` using bubblewrap; it fails
 closed when `bwrap` is unavailable.
@@ -108,7 +115,7 @@ human review.
 
 ```shell
 forge test                                    # 41/41, contracts
-python3 -m unittest test_mcp_server.py -v     # 4/4, MCP
+python3 -m unittest test_mcp_server.py test_intake.py -v   # 30/30, MCP and intake
 ```
 
 To repeat the live ARGt verification, see [`docs/MCP.md`](docs/MCP.md) and pass the
