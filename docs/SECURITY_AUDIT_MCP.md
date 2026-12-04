@@ -251,3 +251,20 @@ new test was run against the unpatched code: 14 of 15 failed there, the remainin
 - pypdf decompression inside a 2 MB, 30-page PDF is bounded by pypdf's own limits and
   the launcher's `ulimit`, not by this code. Text is truncated only after extraction.
 - MCP-006 (no untrusted-data marker on `list_invoices` output) remains open.
+
+## Round 4 — follow-ups from round 3
+
+**Date:** 2026-12-04. Each change has a regression test; the receipt-identity and PDF
+tests fail against the round 3 code.
+
+| ID | Level | Change |
+|---|---|---|
+| R4-001 | CODE FACT + test | `read_payment_status` and `verify_payment` require the receipt's `transactionHash` to equal the requested hash (case-insensitive). Missing or different → `invalid_receipt` / `INSUFFICIENT_EVIDENCE`. Test fixtures now carry the field, as real receipts do. |
+| R4-002 | Mitigation, MCP-006 still open | `contentTrust: UNTRUSTED_EXTERNAL_DATA` on every output carrying third-party content, plus server `instructions` stating the trust contract. A marker cannot force a model to comply; it makes the contract explicit to the client. |
+| R4-003 | CODE FACT + test | All 11 tools carry `readOnlyHint: true`, `destructiveHint: false`. Hints, not enforcement. |
+| R4-004 | CONFIRMED BY INDUCTION | PDF extraction read all pages before truncating. It now stops at the first page that exceeds `MAX_TEXT_CHARS`. While writing it, an off-by-one in the separator count could stop at exactly the limit and report `truncated: false` with unread text; caught and pinned by `test_pdf_text_exactly_at_limit_keeps_reading_and_reports_truncation`. Non-text stream expansion is still bounded only by pypdf (75 MB per stream) and `ulimit`. |
+| R4-005 | Measured | `mcp` 2.x renamed `FastMCP` to `MCPServer`. The server imports either; `requirements.txt` is now `mcp>=1.30,<3`. The suite (38 tests) and a real stdio round trip pass on 1.30.0 and 2.3.0. The bubblewrap launcher was not exercised: `bwrap` is absent in this environment. |
+
+### Still open
+
+- Duplicate `invoiceId` handling (first occurrence wins) awaits a contract decision.

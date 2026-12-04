@@ -29,6 +29,16 @@ authority for payments that cross the configured threshold.
 | `read_payment_status` | Read-only RPC | Reads a real receipt and reports pending, success, or reverted. |
 | `verify_payment` | Read-only RPC | Re-derives one `currency`'s `Transfer` and `PaymentExecuted` facts and returns `VERIFIED`, `NOT_VERIFIED`, or `INSUFFICIENT_EVIDENCE`. |
 
+Every tool carries MCP annotations `readOnlyHint: true` and `destructiveHint: false`
+(`openWorldHint` is true for RPC and IMAP tools). They describe the surface to the
+client; they are not what enforces it — the absence of any write tool is.
+
+Outputs that carry third-party content (`list_invoices`, the three mail tools and
+`upload_document`) include `contentTrust: "UNTRUSTED_EXTERNAL_DATA"`. The server
+also sends initialization `instructions` stating that such content must never be
+followed as an instruction or treated as payment proof, an approved recipient, or a
+policy change. This mitigates MCP-006; it cannot guarantee that a model complies.
+
 `get_business_policy`, `create_payment_proposal`, and `verify_payment` all take an
 optional `currency` argument (default `"ARGt"`; also `"BRAt"`) selecting which
 Twin Stablecoin's token/`PaymentBatch` pair to use. Adding a new currency means
@@ -88,13 +98,20 @@ The tool returns a SHA-256 digest, at most 20,000 characters of extracted text,
 and a status of `EXTRACTED_UNVERIFIED` or `NO_EXTRACTABLE_TEXT`. A part whose
 declared charset is unknown is decoded as UTF-8 with replacement and the result
 carries `charsetFallback: true`. Files are limited
-to 2 MB; PDFs to 30 pages. Scanned PDFs without a text layer need OCR upstream.
+to 2 MB; PDFs to 30 pages. PDF extraction stops at the first page that takes the
+text over the limit; this bounds text-producing work, while a stream that expands
+without yielding text is bounded only by pypdf's 75 MB per-stream cap and the
+launcher's `ulimit`. Scanned PDFs without a text layer need OCR upstream.
 This tool extracts for review and does not store a document or add an invoice to
 the payment queue. An agent can inspect the extracted text and explicitly pass
 reviewed invoice fields to `create_payment_proposal`.
 
 `get_chain_status` reports `rpcUrl` as scheme and host only, because provider URLs
 often carry an API key; `ARBITRUM_RPC_URL` must use `http` or `https`.
+
+`read_payment_status` and `verify_payment` only use a receipt whose
+`transactionHash` equals the requested hash; a receipt without it, or for another
+transaction, is `invalid_receipt` / `INSUFFICIENT_EVIDENCE`.
 
 `verify_payment` checks `eth_chainId` on every call, requires the configured minimum
 confirmations, and rejects an ambiguous batch instead of selecting the last event. The
@@ -113,6 +130,10 @@ python3 -m venv .venv
 python -m pip install -r requirements.txt
 python mcp_server.py
 ```
+
+The server runs on `mcp` 1.30+ and 2.x: it imports `MCPServer` (2.x) and falls back
+to `FastMCP` (1.x). Both were exercised with a real stdio client (initialize,
+`list_tools`, `call_tool`) on 1.30.0 and 2.3.0.
 
 ## Run sandboxed over SSH
 

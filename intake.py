@@ -80,7 +80,21 @@ def extract_document(filename: str, content_base64: str) -> dict:
             reader = PdfReader(io.BytesIO(raw), strict=True)
             if len(reader.pages) > 30:
                 raise ValueError("PDF exceeds the page limit")
-            extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
+            # Stop once the returned text is already over the limit: later
+            # pages would only be decompressed and parsed to be discarded.
+            # This bounds text-producing work, not a page whose streams expand
+            # without yielding text (pypdf caps each stream at 75 MB).
+            pieces = []
+            collected = 0
+            for page in reader.pages:
+                text = page.extract_text() or ""
+                # Same length "\n".join() will produce, so stopping here
+                # always implies truncated=True below.
+                collected += len(text) + (1 if pieces else 0)
+                pieces.append(text)
+                if collected > MAX_TEXT_CHARS:
+                    break
+            extracted = "\n".join(pieces)
         except PdfReadError as exc:
             raise ValueError("PDF cannot be read") from exc
     else:

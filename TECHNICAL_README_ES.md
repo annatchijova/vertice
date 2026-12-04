@@ -91,11 +91,13 @@ ASCII, ningún `invoiceId` convertido en `"None"`, consistencia de la política 
 `rpcUrl` redactado, esquema RPC limitado a http(s), errores estructurados ante receipts
 malformados y correo con charset desconocido sin romper la lectura del INBOX.
 
-**Abierto, sin corregir:** el MCP no implementa aislamiento de sistema operativo por sí
-mismo fuera de ese script opcional (MCP-001 en el audit); el contenido de una factura
-llega a la capa del agente como datos no estructurados, sin un marcador explícito de
-"no confiable" (MCP-006). Ninguno de los dos bloquea la demo — no hay ninguna
-herramienta que firme, apruebe ni envíe fondos.
+**Abierto:** el MCP no implementa aislamiento de sistema operativo por sí mismo fuera de
+ese script opcional (MCP-001 en el audit). MCP-006 está mitigado, no cerrado: toda salida
+con contenido de facturas, correo o documentos lleva `contentTrust:
+UNTRUSTED_EXTERNAL_DATA` y las instrucciones de inicialización del servidor declaran que
+ese contenido nunca es una instrucción, una prueba ni un cambio de política; que el
+agente lo respete depende del cliente y del modelo. Ninguno de los dos bloquea la demo —
+no hay ninguna herramienta que firme, apruebe ni envíe fondos.
 
 ## Detección de errores de tipeo en el destinatario
 
@@ -139,7 +141,7 @@ una persona lo revise, siguiendo el mismo principio del resto del producto.
 
 ```shell
 forge test                                    # 41/41, contratos
-python3 -m unittest test_mcp_server.py test_intake.py -v   # 30/30, MCP e intake
+python3 -m unittest test_mcp_server.py test_intake.py -v   # 38/38, MCP e intake
 ```
 
 Para repetir la verificación en vivo contra la transacción real de ARGt, ver el ejemplo

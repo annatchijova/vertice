@@ -77,9 +77,11 @@ The process can run through `scripts/run_mcp_sandboxed.sh` using bubblewrap; it 
 closed when `bwrap` is unavailable.
 
 **Open items:** the MCP does not provide operating-system isolation outside the optional
-launcher (MCP-001), and invoice content reaches the agent as unstructured data without
-an explicit untrusted-data marker (MCP-006). Neither issue adds a signing or fund
-transfer tool to the MCP.
+launcher (MCP-001). MCP-006 is mitigated, not closed: every output carrying invoice, mail
+or document content is marked `contentTrust: UNTRUSTED_EXTERNAL_DATA` and the server's
+initialization instructions state that such content is never an instruction, proof or
+policy change, but whether the agent honors that depends on the client and the model.
+Neither issue adds a signing or fund transfer tool to the MCP.
 
 ## Recipient typo detection
 
@@ -115,7 +117,7 @@ human review.
 
 ```shell
 forge test                                    # 41/41, contracts
-python3 -m unittest test_mcp_server.py test_intake.py -v   # 30/30, MCP and intake
+python3 -m unittest test_mcp_server.py test_intake.py -v   # 38/38, MCP and intake
 ```
 
 To repeat the live ARGt verification, see [`docs/MCP.md`](docs/MCP.md) and pass the

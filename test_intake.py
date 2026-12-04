@@ -12,6 +12,7 @@ class IntakeTests(unittest.TestCase):
         result = mcp_server.upload_document("invoice.txt", payload)
         self.assertEqual(result["text"], "invoice INV-1\namount 50")
         self.assertEqual(result["status"], "EXTRACTED_UNVERIFIED")
+        self.assertEqual(result["contentTrust"], mcp_server.UNTRUSTED)
         self.assertEqual(len(result["sha256"]), 64)
 
     def test_document_rejects_bad_input(self):
@@ -94,6 +95,46 @@ class IntakeTests(unittest.TestCase):
         with patch.object(intake, "_connect", return_value=LargeConnection()):
             result = mcp_server.read_mail_message("42")
         self.assertEqual(result["messages"], [{"uid": "42", "status": "TOO_LARGE"}])
+
+    def test_pdf_extraction_stops_once_text_limit_is_exceeded(self):
+        from pypdf import PdfWriter
+        import io
+        writer = PdfWriter()
+        for _ in range(10):
+            writer.add_blank_page(width=72, height=72)
+        output = io.BytesIO()
+        writer.write(output)
+        calls = []
+
+        def fake_extract(_page, *args, **kwargs):
+            calls.append(1)
+            return "x" * (intake.MAX_TEXT_CHARS // 2)
+
+        with patch("pypdf.PageObject.extract_text", fake_extract):
+            result = mcp_server.upload_document("big.pdf", base64.b64encode(output.getvalue()).decode())
+        self.assertTrue(result["truncated"])
+        self.assertEqual(len(result["text"]), intake.MAX_TEXT_CHARS)
+        self.assertEqual(len(calls), 2)
+
+    def test_pdf_text_exactly_at_limit_keeps_reading_and_reports_truncation(self):
+        from pypdf import PdfWriter
+        import io
+        writer = PdfWriter()
+        for _ in range(3):
+            writer.add_blank_page(width=72, height=72)
+        output = io.BytesIO()
+        writer.write(output)
+        # Two pages joined by one newline are exactly MAX_TEXT_CHARS long; the
+        # third page still has text, so the result must say it was truncated.
+        half = (intake.MAX_TEXT_CHARS - 1) // 2
+        sizes = iter([half, intake.MAX_TEXT_CHARS - 1 - half, 5])
+
+        def fake_extract(_page, *args, **kwargs):
+            return "x" * next(sizes)
+
+        with patch("pypdf.PageObject.extract_text", fake_extract):
+            result = mcp_server.upload_document("edge.pdf", base64.b64encode(output.getvalue()).decode())
+        self.assertTrue(result["truncated"])
 
 
 BOGUS_CHARSET_MAIL = (
