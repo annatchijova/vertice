@@ -305,3 +305,48 @@ is also stricter than this code requires: the server imports, delivers `instruct
 and emits annotations on all 11 tools under `mcp` 1.27.1. Which release first provides
 `ToolAnnotations` and `@tool(annotations=...)` was not bisected, so the floor was left
 at `1.30` rather than lowered on a single data point.
+
+## Round 5 — cross-batch invoice identity (2026-12-05)
+
+**Base:** `main` at `87f3ba8`. **Method:** the feature was designed from the documented
+premise, then every premise was checked against the deployed contracts and the live RPC
+before being relied on. Three of the four findings below invalidated a premise and
+changed the design; each is reproducible with the commands in the entries.
+
+| ID | Severity | Level | Finding |
+|---|---|---|---|
+| R5-001 | Medium | CONFIRMED BY INDUCTION | This document and both TECHNICAL_READMEs stated `invoiceRef = keccak256(id)`. Wrong field: `ops/src/domain/invoice.ts` has both the slug `id` (`paulista-482115`) and the supplier `number` (`NF-e 000.482.115`), and only `number` is hashed. Hashing the slug would have produced only false negatives while reporting a clean history. |
+| R5-002 | Medium | CODE FACT | `PaymentBatch.executedInvoices` exists in `src/PaymentBatch.sol` but its getter is absent from the deployed bytecode of both PaymentBatch contracts: selector `0x057e0384` not present in `eth_getCode`, and an `eth_call` reverts with `execution reverted`. The repo source is ahead of the deployment. The read path uses the indexed `PaymentExecuted` event instead. |
+| R5-003 | Low | Measured | On the public Arbitrum RPC, one value per topic position allows a 10,000,000-block `eth_getLogs` range, but an OR-array in a topic position drops it to 100,000 (`narrow the block range, or send one value per position`). With the deployment ~8.3M blocks back, server-side ref filtering would cost ~83x the queries. Events are read per window and matched locally, so the query count does not grow with the invoice count. |
+| R5-004 | Medium outside a working sandbox | CONFIRMED BY INDUCTION | Pre-existing, unrelated to this feature: the launcher binds `/etc` read-only but not `/run`, so on a systemd-resolved host `/etc/resolv.conf` (a symlink into `/run`) dangles inside the sandbox and every DNS lookup fails with `Name or service not known`. `get_chain_status`, `read_payment_status` and `verify_payment` all failed inside the sandbox despite `--share-net`. Fixed by binding the resolved target at its own path; binding over `/etc/resolv.conf` is impossible, since bwrap cannot create a mountpoint inside the read-only `/etc` bind. |
+
+### Verification
+
+- `keccak.py` is stdlib-only because `hashlib.sha3_256` is FIPS-202 (0x06 padding), not
+  Keccak (0x01), and returns a different digest. Pinned by the four official vectors and
+  by nine values generated with viem's `keccak256(stringToHex(...))` — the call the OPS
+  layer uses — covering multibyte UTF-8, a zero-width space, and a multi-block input.
+  The derived selector matches viem's `toFunctionSelector`.
+- Deployment blocks read from the chain: ARGt `0x21bf98…3965` created in block 522117377
+  (tx `0x6d00183d…ea55`, receipt `to` null, `contractAddress` the batch), BRAt
+  `0xb66534…47ca` in block 522143920. `VERTICE_PAYMENT_BATCH_FROM_BLOCK` must be the
+  earlier of the two.
+- Live end-to-end through `scripts/run_mcp_sandboxed.sh` against Arbitrum One: the one
+  executed ARGt payment is found (`0x99c5fad1…52b4`), two invoices with an
+  `invoiceNumber` come back `CHECKED` and `READY`, one without comes back `UNCHECKED`,
+  and the proposal reports `PARTIAL` with the reason. 74 tests pass offline.
+
+### Not resolved, recorded
+
+- **No live positive case.** The only executed ARGt payment's `invoiceRef` is hardcoded
+  in the fixtures, so the text that was hashed is not in the repo and that invoice can
+  never be history-checked from text. The exclusion paths are covered offline only.
+- **Detection, not proof.** The chain stores hashes, so paid numbers cannot be
+  enumerated, only tested; case folding is not invertible, so the candidate set is
+  heuristic. Homoglyphs still need UTS #39.
+- **A 429 was observed** on a 20-call JSON-RPC batch against the public RPC while
+  scanning for the deployment block. Normal operation issues one window query, but
+  `MAX_RPC_BATCH` is not a rate-limit guarantee.
+- **The window grows with the chain.** Past `MAX_LOG_QUERIES` windows, or when a
+  response exceeds the size limit, the result is `UNCHECKED` rather than partial.
+- MCP-006 remains open, unchanged by this round.

@@ -27,6 +27,7 @@ except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server
 
 from intake import extract_document, read_mail, read_mail_attachment
+from keccak import keccak256_hex
 
 # Sent to the client at initialization. It does not stop prompt injection; it
 # states the trust contract so the agent layer can apply it (MCP-006).
@@ -160,13 +161,14 @@ def _redacted_rpc_url() -> str:
     return f"{parts.scheme}://{host}" if parts.scheme and host else "<invalid>"
 
 
-def _rpc(method: str, params: list[Any]) -> Any:
+def _rpc_post(payload: Any) -> Any:
+    """POST one JSON-RPC document (object or batch array) and return the
+    parsed body. Transport only: JSON-RPC level errors are the caller's."""
     if urllib.parse.urlsplit(RPC_URL).scheme not in {"https", "http"}:
         raise RuntimeError("ARBITRUM_RPC_URL must use http or https")
-    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     request = urllib.request.Request(
         RPC_URL,
-        data=payload,
+        data=json.dumps(payload).encode(),
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -183,14 +185,52 @@ def _rpc(method: str, params: list[Any]) -> Any:
             raw_body = response.read(MAX_RPC_RESPONSE_BYTES + 1)
             if len(raw_body) > MAX_RPC_RESPONSE_BYTES:
                 raise RuntimeError("RPC response exceeds the size limit")
-            body = json.loads(raw_body.decode("utf-8"))
+            return json.loads(raw_body.decode("utf-8"))
     except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"RPC unavailable: {exc}") from exc
+
+
+def _rpc(method: str, params: list[Any]) -> Any:
+    body = _rpc_post({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
     if not isinstance(body, dict):
         raise RuntimeError("RPC response is not a JSON-RPC object")
     if body.get("error"):
         raise RuntimeError(f"RPC error: {body['error']}")
     return body.get("result")
+
+
+def _rpc_batch(calls: list[tuple[str, list[Any]]]) -> list[Any]:
+    """One HTTP round trip for several calls, results in request order.
+
+    A JSON-RPC batch response may legally arrive reordered, so results are
+    matched by id instead of by position. A missing, duplicated or errored
+    entry fails the whole batch: read positionally, a reordered response
+    would silently answer one question with another question's result.
+    """
+    if not calls:
+        return []
+    payload = [
+        {"jsonrpc": "2.0", "id": index, "method": method, "params": params}
+        for index, (method, params) in enumerate(calls)
+    ]
+    body = _rpc_post(payload)
+    if not isinstance(body, list) or len(body) != len(calls):
+        raise RuntimeError("RPC batch response does not match the request")
+    results: dict[int, Any] = {}
+    for item in body:
+        if not isinstance(item, dict):
+            raise RuntimeError("RPC batch entry is not an object")
+        if item.get("error"):
+            raise RuntimeError(f"RPC error: {item['error']}")
+        index = item.get("id")
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise RuntimeError("RPC batch entry has a non-integer id")
+        if index in results or not 0 <= index < len(calls):
+            raise RuntimeError("RPC batch entry has a duplicate or out-of-range id")
+        results[index] = item.get("result")
+    if len(results) != len(calls):
+        raise RuntimeError("RPC batch response is incomplete")
+    return [results[index] for index in range(len(calls))]
 
 
 def _word_address(topic: str) -> str:
@@ -662,7 +702,172 @@ def _conflicting_invoice_ids(invoices: list[Any]) -> set[str]:
     return {invoice_id for invoice_id, variants in keys.items() if len(variants) > 1}
 
 
-@mcp.tool(annotations=LOCAL)
+# PaymentExecuted(bytes32 runId, bytes32 invoiceRef, address recipient, uint256)
+# is read instead of PaymentBatch.executedInvoices: that mapping exists in
+# src/PaymentBatch.sol but its getter is absent from the deployed bytecode of
+# both configured PaymentBatch contracts (selector 0x057e0384 not present; an
+# eth_call reverts), so the repo source is ahead of the deployment. The event
+# is emitted by the deployed code and its invoiceRef is indexed.
+#
+# The window start is required configuration, never a default: a fromBlock
+# later than the deployment would miss older payments and report a clean
+# history that was never actually searched.
+PAYMENT_BATCH_FROM_BLOCK = os.environ.get("VERTICE_PAYMENT_BATCH_FROM_BLOCK", "")
+# Every PaymentExecuted log in the window is read and the paid invoiceRefs are
+# matched locally, instead of filtering by an invoiceRef topic array. Measured
+# on this provider: one value per topic position allows a 10,000,000-block
+# range, while an OR-array in a topic drops the allowance to 100,000 ("narrow
+# the block range, or send one value per position"). Filtering server-side
+# would therefore cost ~83x more queries than reading the events.
+LOG_BLOCK_SPAN = 9_500_000
+# A search needing more windows than this is reported UNCHECKED rather than
+# searched in part: a partial check that looks complete is the failure to avoid.
+MAX_LOG_QUERIES = 60
+MAX_RPC_BATCH = 20
+
+
+def _invoice_ref(invoice_number: str) -> str:
+    """The on-chain identity of an invoice: keccak256 over the exact UTF-8
+    text of the supplier's invoice number.
+
+    The preimage is the supplier's number (`number` in
+    ops/src/domain/invoice.ts, e.g. "NF-e 000.482.115"), not the internal slug
+    (`id`, e.g. "paulista-482115"). They are different fields and only the
+    former is hashed into invoiceRef, so hashing a slug would look up a key
+    the chain never recorded and every answer would be a false negative.
+    """
+    return keccak256_hex(invoice_number.encode("utf-8"))
+
+
+def _variant_forms(invoice_number: str) -> dict[str, str]:
+    """Bounded alternative texts that an already-paid invoice could have used
+    for the same human-readable number, excluding the exact text itself.
+
+    Heuristic by construction, and it cannot be made complete: the chain
+    stores hashes, not texts, so what was already paid cannot be enumerated,
+    only tested against candidates. Case folding is not invertible, so only
+    the common foldings are tried, and homoglyphs stay out of reach without
+    Unicode confusables (UTS #39).
+    """
+    normalized = unicodedata.normalize("NFKC", invoice_number).strip()
+    visible = "".join(
+        char for char in normalized if unicodedata.category(char) not in {"Cc", "Cf"}
+    )
+    forms = {
+        "stripped": invoice_number.strip(),
+        "nfkc": normalized,
+        "visible": visible,
+        "upper": visible.upper(),
+        "lower": visible.lower(),
+    }
+    return {
+        label: text for label, text in forms.items() if text and text != invoice_number
+    }
+
+
+def _log_windows(from_block: int, latest: int) -> list[tuple[str, str]]:
+    windows = []
+    start = from_block
+    while start <= latest:
+        stop = min(start + LOG_BLOCK_SPAN - 1, latest)
+        windows.append((hex(start), hex(stop)))
+        start = stop + 1
+    return windows
+
+
+def _paid_invoice_refs(payment_batch: str) -> set[str]:
+    """Every invoiceRef that appears in a PaymentExecuted event.
+
+    Raises when the chain cannot answer, including when the search window is
+    not configured, and when a window's response exceeds the response size
+    limit. The caller must report UNCHECKED instead of reading an unanswered
+    query as "nothing was paid": a silent false negative is a double payment.
+    """
+    if not DECIMAL_RE.fullmatch(PAYMENT_BATCH_FROM_BLOCK or ""):
+        raise RuntimeError(
+            "VERTICE_PAYMENT_BATCH_FROM_BLOCK is not set to the PaymentBatch "
+            "deployment block, so payment history cannot be searched"
+        )
+    from_block = int(PAYMENT_BATCH_FROM_BLOCK)
+    latest = _quantity(_rpc("eth_blockNumber", []), "blockNumber")
+    if from_block > latest:
+        raise RuntimeError("VERTICE_PAYMENT_BATCH_FROM_BLOCK is past the latest block")
+    windows = _log_windows(from_block, latest)
+    if len(windows) > MAX_LOG_QUERIES:
+        raise RuntimeError(
+            f"{len(windows)} block windows exceed the {MAX_LOG_QUERIES} query limit"
+        )
+    calls = [
+        (
+            "eth_getLogs",
+            [{
+                "address": payment_batch,
+                # One value per position, so the provider allows the wide range.
+                "topics": [PAYMENT_EXECUTED_TOPIC],
+                "fromBlock": start,
+                "toBlock": stop,
+            }],
+        )
+        for start, stop in windows
+    ]
+    paid: set[str] = set()
+    for index in range(0, len(calls), MAX_RPC_BATCH):
+        for result in _rpc_batch(calls[index:index + MAX_RPC_BATCH]):
+            if not isinstance(result, list):
+                raise RuntimeError("eth_getLogs did not return a list")
+            for entry in result:
+                if not isinstance(entry, dict):
+                    raise RuntimeError("eth_getLogs entry is not an object")
+                topics = entry.get("topics")
+                if not isinstance(topics, list) or len(topics) < 3:
+                    raise RuntimeError("PaymentExecuted log has no invoiceRef topic")
+                paid.add(_require_hash(topics[2], "invoiceRef"))
+    return paid
+
+
+def _invoice_history(
+    invoices: list[Any], payment_batch: str
+) -> tuple[dict[str, dict[str, str]], set[str], str]:
+    """Candidate refs per invoice number, the subset already paid on chain,
+    and the reason the lookup did not happen (empty when it did).
+
+    Invoices without an `invoiceNumber` contribute no candidates: their
+    identity preimage is unknown, so they are reported UNCHECKED rather than
+    checked against a key the chain never recorded.
+    """
+    numbers = sorted({
+        number
+        for invoice in invoices
+        if isinstance(invoice, dict)
+        for number in [_scalar_field(invoice.get("invoiceNumber"))]
+        if number and len(number) <= MAX_FIELD_LENGTH
+    })
+    candidates = {
+        number: {
+            label: _invoice_ref(text)
+            for label, text in {"exact": number, **_variant_forms(number)}.items()
+        }
+        for number in numbers
+    }
+    distinct = sorted({ref for forms in candidates.values() for ref in forms.values()})
+    if not distinct:
+        return candidates, set(), ""
+    try:
+        paid = _paid_invoice_refs(payment_batch)
+    except (RuntimeError, ValueError) as exc:
+        return candidates, set(), str(exc)
+    return candidates, paid.intersection(distinct), ""
+
+
+def _history_summary(checked: int, total: int) -> str:
+    """CHECKED only when every invoice was checked. PARTIAL is not a pass for
+    the unchecked ones: it names exactly how far the check reached."""
+    if total == 0 or checked == total:
+        return "CHECKED"
+    return "PARTIAL" if checked else "UNCHECKED"
+
+
+@mcp.tool(annotations=REMOTE)
 def create_payment_proposal(
     invoices: list[dict[str, Any]], currency: str = DEFAULT_CURRENCY
 ) -> dict[str, Any]:
@@ -688,6 +893,28 @@ def create_payment_proposal(
     NON_CANONICAL_INVOICE_ID; distinct IDs that differ only in case,
     whitespace, width or invisible characters are all excluded as
     POSSIBLE_DUPLICATE_VARIANT for a human to resolve.
+
+    Cross-batch history is checked per invoice, from the optional
+    `invoiceNumber` field: the supplier's invoice number, which is what gets
+    hashed into the on-chain `invoiceRef`. The internal slug `invoiceId` is a
+    different field and is NOT the preimage, so it cannot be used for this.
+    The exact number and a bounded set of variant forms are searched in the
+    `PaymentExecuted` logs of the currency's PaymentBatch:
+    ALREADY_EXECUTED_ON_CHAIN for the exact ref, or
+    VARIANT_ALREADY_EXECUTED_ON_CHAIN (with `executedVariantForm`) when a
+    folded form was already paid.
+
+    This is detection, never proof of non-duplication: the chain stores
+    hashes, not texts, so paid numbers cannot be enumerated, only tested, and
+    homoglyphs are out of reach without UTS #39 confusables.
+
+    Each item carries `onChainHistory`: `CHECKED`, or `UNCHECKED` when it has
+    no `invoiceNumber` or the chain could not be searched (no
+    `VERTICE_PAYMENT_BATCH_FROM_BLOCK`, RPC unavailable, too many queries).
+    The proposal's own `onChainHistory` is `CHECKED` only when every invoice
+    was checked, else `PARTIAL` or `UNCHECKED`, with `onChainHistoryDetail`
+    naming the reason. An UNCHECKED item carries no cross-batch guarantee: a
+    caller must not read it as history-clean.
     """
     try:
         if not isinstance(invoices, list) or len(invoices) > MAX_INVOICES:
@@ -698,6 +925,10 @@ def create_payment_proposal(
         batch_cap = int(policy["maxAmountPerBatch"])
         conflicting = _conflicting_invoice_ids(invoices)
         variants = _variant_invoice_ids(invoices)
+        candidates, executed_refs, history_error = _invoice_history(
+            invoices, policy["paymentBatch"]
+        )
+        checked_count = 0
         seen: set[str] = set()
         accepted: list[dict[str, Any]] = []
         excluded: list[dict[str, Any]] = []
@@ -726,6 +957,30 @@ def create_payment_proposal(
             elif invoice_id in seen:
                 reasons.append("POSSIBLE_DUPLICATE")
             seen.add(invoice_id)
+            invoice_number = _scalar_field(invoice.get("invoiceNumber"))
+            if len(invoice_number) > MAX_FIELD_LENGTH:
+                return _error("proposal_failed", "invoice field exceeds the length limit")
+            forms = candidates.get(invoice_number, {})
+            executed_form = ""
+            # An invoice is history-checked only when its own preimage was
+            # known AND the chain answered. Anything else is UNCHECKED, never
+            # a clean history by default.
+            item_history = "CHECKED" if forms and not history_error else "UNCHECKED"
+            if item_history == "CHECKED":
+                checked_count += 1
+                if forms["exact"] in executed_refs:
+                    reasons.append("ALREADY_EXECUTED_ON_CHAIN")
+                else:
+                    executed_form = next(
+                        (
+                            label
+                            for label, ref in forms.items()
+                            if label != "exact" and ref in executed_refs
+                        ),
+                        "",
+                    )
+                    if executed_form:
+                        reasons.append("VARIANT_ALREADY_EXECUTED_ON_CHAIN")
             typo: dict[str, Any] | None = None
             if not ADDRESS_RE.fullmatch(recipient):
                 reasons.append("RECIPIENT_NOT_APPROVED")
@@ -741,14 +996,21 @@ def create_payment_proposal(
             if total + amount > batch_cap:
                 reasons.append("EXCEEDS_BATCH_CAP")
             item = {"invoiceId": invoice_id, "recipient": recipient, "amount": raw_amount}
+            if invoice_number:
+                item["invoiceNumber"] = invoice_number
+            if forms:
+                item["invoiceRef"] = forms["exact"]
+            item["onChainHistory"] = item_history
             if typo is not None:
                 item["typoSuggestion"] = typo
+            if executed_form:
+                item["executedVariantForm"] = executed_form
             if reasons:
                 excluded.append({**item, "action": "EXCLUDED", "reasons": reasons})
             else:
                 accepted.append({**item, "action": "READY"})
                 total += amount
-        return {
+        result = {
             "ok": True,
             "currency": currency,
             "chainId": policy["chainId"],
@@ -756,8 +1018,14 @@ def create_payment_proposal(
             "accepted": accepted,
             "excluded": excluded,
             "totalAmount": str(total),
+            "onChainHistory": _history_summary(checked_count, len(accepted) + len(excluded)),
             "execution": "NO_TRANSACTION_SUBMITTED",
         }
+        if history_error:
+            result["onChainHistoryDetail"] = history_error
+        elif checked_count < len(accepted) + len(excluded):
+            result["onChainHistoryDetail"] = "invoices without an invoiceNumber were not checked"
+        return result
     except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         return _error("proposal_failed", str(exc))
 

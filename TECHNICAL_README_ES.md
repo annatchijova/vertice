@@ -99,11 +99,18 @@ ese contenido nunca es una instrucción, una prueba ni un cambio de política; q
 agente lo respete depende del cliente y del modelo. Ninguno de los dos bloquea la demo —
 no hay ninguna herramienta que firme, apruebe ni envíe fondos.
 
-**Tensión conocida, diferida:** on-chain la identidad de una factura es el texto exacto
-(`invoiceRef = keccak256(id)`), así que una variante del ID podría pagarse de nuevo en un
-lote posterior. El MCP marca variantes solo dentro de una misma propuesta
-(`POSSIBLE_DUPLICATE_VARIANT`, `NON_CANONICAL_INVOICE_ID`). Opciones y restricciones en
-[`docs/MCP.md`](docs/MCP.md#known-tension-invoice-identity-open-deferred).
+**Identidad de factura entre lotes:** on-chain la identidad es el texto exacto del
+número de factura del proveedor, hasheado (`invoiceRef = keccak256(number)`), y no el
+slug interno `id`, que es otro campo y nunca se hashea. `create_payment_proposal` acepta
+un `invoiceNumber` opcional y busca en los logs `PaymentExecuted` del PaymentBatch
+desplegado ese ref exacto y un conjunto acotado de formas variantes, excluyendo con
+`ALREADY_EXECUTED_ON_CHAIN` o `VARIANT_ALREADY_EXECUTED_ON_CHAIN`. Es detección, no
+prueba: la cadena guarda hashes, no textos, así que los números pagados no se pueden
+enumerar y los homóglifos necesitan UTS #39. Cada ítem reporta `onChainHistory`
+(`CHECKED`/`UNCHECKED`) y la propuesta reporta `CHECKED`, `PARTIAL` o `UNCHECKED`; un
+ítem no verificado no tiene ninguna garantía entre lotes. Requiere
+`VERTICE_PAYMENT_BATCH_FROM_BLOCK`. Mecanismo, límites y las mediciones que los
+respaldan en [`docs/MCP.md`](docs/MCP.md#invoice-identity-across-batches).
 
 ## Detección de errores de tipeo en el destinatario
 

@@ -18,7 +18,8 @@ if (( 8#$BWRAP_MODE & 18 )); then
   exit 78
 fi
 
-if [[ ! -f "$PROJECT_DIR/mcp_server.py" || ! -f "$PROJECT_DIR/intake.py" || ! -x "$PROJECT_DIR/.venv/bin/python" ]]; then
+if [[ ! -f "$PROJECT_DIR/mcp_server.py" || ! -f "$PROJECT_DIR/intake.py" \
+   || ! -f "$PROJECT_DIR/keccak.py" || ! -x "$PROJECT_DIR/.venv/bin/python" ]]; then
   echo "MCP source files or the local MCP virtualenv are missing from $PROJECT_DIR" >&2
   echo "or .venv/bin/python is not installed; run: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt" >&2
   exit 78
@@ -46,6 +47,15 @@ else
   INVOICE_RELATIVE=""
 fi
 
+# /etc is bound read-only, but on a systemd-resolved host /etc/resolv.conf is
+# a symlink into /run, which is not bound: inside the sandbox it dangles and
+# every DNS lookup fails with "Name or service not known", so every network
+# tool fails even though --share-net is set. The target is bound at its own
+# path so the existing symlink resolves; binding over /etc/resolv.conf itself
+# is not possible, because bwrap cannot create a mountpoint inside the
+# read-only /etc bind.
+RESOLV_CONF="$(realpath -e /etc/resolv.conf 2>/dev/null || true)"
+
 ARGS=(
   --clearenv
   --ro-bind /usr /usr
@@ -56,6 +66,7 @@ ARGS=(
   --dir /app
   --ro-bind "$PROJECT_DIR/mcp_server.py" /app/mcp_server.py
   --ro-bind "$PROJECT_DIR/intake.py" /app/intake.py
+  --ro-bind "$PROJECT_DIR/keccak.py" /app/keccak.py
   --ro-bind "$PROJECT_DIR/.venv" /app/.venv
   --chmod 0555 /app
   --tmpfs /home
@@ -84,6 +95,13 @@ ARGS=(
   --gid 65534
 )
 
+if [[ -z "$RESOLV_CONF" || ! -f "$RESOLV_CONF" ]]; then
+  echo "warning: /etc/resolv.conf does not resolve to a file; DNS will fail inside the sandbox" >&2
+elif [[ "$RESOLV_CONF" != "/etc/resolv.conf" ]]; then
+  # A plain /etc/resolv.conf is already covered by the /etc bind.
+  ARGS+=(--ro-bind "$RESOLV_CONF" "$RESOLV_CONF")
+fi
+
 # Bound the MCP process even if a malformed fixture or RPC response reaches a
 # dependency. These are resource limits, not correctness or authorization.
 ulimit -c 0
@@ -100,6 +118,7 @@ for name in \
   BRAT_PAYMENT_BATCH_ADDRESS \
   BRAT_PAYMENT_RECEIPT_REGISTRY_ADDRESS \
   VERTICE_MIN_CONFIRMATIONS \
+  VERTICE_PAYMENT_BATCH_FROM_BLOCK \
   MAX_AMOUNT_PER_PAYMENT \
   MAX_AMOUNT_PER_BATCH \
   VERTICE_POLICY_JSON; do

@@ -83,11 +83,18 @@ initialization instructions state that such content is never an instruction, pro
 policy change, but whether the agent honors that depends on the client and the model.
 Neither issue adds a signing or fund transfer tool to the MCP.
 
-**Known tension, deferred:** invoice identity is exact-text on-chain (`invoiceRef =
-keccak256(id)`), so an ID variant could be paid again in a later batch. The MCP flags
-variants only within one proposal (`POSSIBLE_DUPLICATE_VARIANT`,
-`NON_CANONICAL_INVOICE_ID`). Options and constraints are in
-[`docs/MCP.md`](docs/MCP.md#known-tension-invoice-identity-open-deferred).
+**Invoice identity across batches:** on-chain identity is the exact text of the
+supplier's invoice number, hashed (`invoiceRef = keccak256(number)`) - not the internal
+slug `id`, which is a different field and is never hashed. `create_payment_proposal`
+takes an optional `invoiceNumber` and searches the deployed PaymentBatch's
+`PaymentExecuted` logs for that exact ref and for a bounded set of variant forms,
+excluding `ALREADY_EXECUTED_ON_CHAIN` or `VARIANT_ALREADY_EXECUTED_ON_CHAIN`. It is
+detection, not proof: the chain stores hashes, not texts, so paid numbers cannot be
+enumerated and homoglyphs need UTS #39. Every item reports `onChainHistory`
+(`CHECKED`/`UNCHECKED`) and the proposal reports `CHECKED`, `PARTIAL` or `UNCHECKED`;
+an unchecked item carries no cross-batch guarantee. Requires
+`VERTICE_PAYMENT_BATCH_FROM_BLOCK`. Mechanism, limits and the measurements behind them
+are in [`docs/MCP.md`](docs/MCP.md#invoice-identity-across-batches).
 
 ## Recipient typo detection
 

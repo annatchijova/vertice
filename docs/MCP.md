@@ -69,24 +69,65 @@ Invoice IDs are never merged or rewritten, because OPS derives the on-chain
   is excluded. Leading zeros are not folded (`00001043` and `1043` stay distinct),
   and neither are homoglyphs (Cyrillic `І` vs Latin `I`).
 
-### Known tension: invoice identity (open, deferred)
+### Invoice identity across batches
 
-The MCP and the contract do not agree on what "the same invoice" means, and this
-version does not resolve it:
+**Correction (2026-12-05).** Earlier revisions of this document and of both
+TECHNICAL_READMEs stated that `invoiceRef = keccak256(id)`. That named the wrong
+field. `ops/src/domain/invoice.ts` carries both an internal slug `id`
+(`paulista-482115`, used for the URL) and the supplier's invoice `number`
+(`NF-e 000.482.115`), and only `number` is hashed into `invoiceRef`. Hashing a slug
+would look up a key the chain never recorded, so every answer would be a false
+negative while the result looked clean.
 
-- `PaymentBatch` rejects an already-paid `invoiceRef`, but `invoiceRef` is the hash
-  of the exact ID text. A variant (`FC-A-1` / `fc-a-1 `) is a new hash, so the
-  contract would pay it again **across batches**.
-- The MCP only sees one proposal and keeps no history. Its variant detection
-  protects within a proposal, never across batches.
-- Fixing it across batches needs either a canonical ID form used to compute
-  `invoiceRef` (which must not change the hash of any ID already paid: folding case
-  would change `FC-A-…` or `NF-e …`) or a pre-proposal check against
-  `executedInvoices`, which still only catches exact repeats.
-- Homoglyph detection would need Unicode confusables (UTS #39).
+`create_payment_proposal` therefore takes an optional `invoiceNumber` per invoice and
+searches the deployed PaymentBatch's `PaymentExecuted` logs:
 
-This was deferred deliberately at the project's current stage. Revisit before
-handling real supplier volume.
+- The exact ref (`ALREADY_EXECUTED_ON_CHAIN`) and a bounded set of variant forms -
+  stripped, NFKC, invisible-free, upper, lower - reported as
+  `VARIANT_ALREADY_EXECUTED_ON_CHAIN` with `executedVariantForm` naming which form
+  matched. IDs and numbers are never merged or rewritten.
+- Requires `VERTICE_PAYMENT_BATCH_FROM_BLOCK`, the PaymentBatch deployment block.
+  There is deliberately no default: a `fromBlock` later than the deployment would
+  miss older payments and report a history that was never searched. One value serves
+  both currencies, so it must be the earlier deployment. Measured from the chain:
+  ARGt `0x21bf98…3965` was created in block 522117377 (tx `0x6d00183d…ea55`, `to`
+  null, `contractAddress` the batch) and BRAt `0xb66534…47ca` in block 522143920, so
+  522117377 is the safe value. A wider window is safe; a later one is not.
+- Each item carries `onChainHistory` (`CHECKED` / `UNCHECKED`); the proposal carries
+  `CHECKED` only when every invoice was checked, else `PARTIAL` or `UNCHECKED` with
+  `onChainHistoryDetail`. An `UNCHECKED` item has no cross-batch guarantee and must
+  not be read as history-clean.
+
+**Why the logs and not `executedInvoices`.** `src/PaymentBatch.sol` declares
+`mapping(bytes32 => bool) public executedInvoices`, but its getter is absent from the
+deployed bytecode of both configured PaymentBatch contracts (selector `0x057e0384` not
+present in `eth_getCode`; an `eth_call` reverts with `execution reverted`). The repo
+source is ahead of what is deployed on Arbitrum. The `PaymentExecuted` event is emitted
+by the deployed code and its `invoiceRef` is indexed, so it is readable today.
+
+**Why the events are read instead of filtered server-side.** Measured on the public
+Arbitrum RPC: one value per topic position allows a 10,000,000-block range, while an
+OR-array in a topic position drops the allowance to 100,000 (`narrow the block range,
+or send one value per position`). With the deployment ~8.3M blocks back, filtering by
+an `invoiceRef` array would cost roughly 83x more queries than reading every
+`PaymentExecuted` event in one window and matching locally. The query count therefore
+does not grow with the invoice count.
+
+**Limits, stated rather than hidden.**
+
+- Detection, never proof of non-duplication: the chain stores hashes, not texts, so
+  paid numbers cannot be enumerated, only tested against candidates. Case folding is
+  not invertible, so the candidate set is heuristic.
+- Homoglyphs (Cyrillic `І` vs Latin `I`) are out of reach without Unicode confusables
+  (UTS #39).
+- An invoice whose `invoiceRef` was recorded without its preimage cannot be checked
+  from text at all. The one executed ARGt payment is such a case: its ref is
+  hardcoded in the fixtures, so the hashed text is not in the repo.
+- The window grows with the chain. Past `MAX_LOG_QUERIES` windows, or when a window's
+  response exceeds the response size limit, the result is `UNCHECKED` rather than a
+  partial check presented as complete.
+- Within a single proposal, `POSSIBLE_DUPLICATE_VARIANT` and
+  `NON_CANONICAL_INVOICE_ID` still apply to `invoiceId` independently of any of this.
 
 Invoice `invoiceId` and `amount` must be strings or integers. `null`, booleans,
 objects, and non-ASCII digits are excluded (`MISSING_INVOICE_ID`,
@@ -102,6 +143,11 @@ exact rule and its separate counterpart in the OPS frontend. It never auto-corre
 ```shell
 export ARBITRUM_RPC_URL=https://arb1.arbitrum.io/rpc
 export VERTICE_MIN_CONFIRMATIONS=12
+# Earliest PaymentBatch deployment block. No default: without it, cross-batch
+# invoice history is reported UNCHECKED instead of being guessed. One value
+# covers both deployments, so it must be the EARLIER of the two (ARGt
+# 522117377, BRAt 522143920); a later block would silently skip history.
+export VERTICE_PAYMENT_BATCH_FROM_BLOCK=522117377
 # ARGt (default currency)
 export ARGT_ADDRESS=0x59863989d080b22476db95656d0c3cc18be92214
 export PAYMENT_BATCH_ADDRESS=0x21bf9822877502ea7e5c2f973c0e335174763965

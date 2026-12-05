@@ -48,7 +48,64 @@ def receipt(logs: list[dict], block: int = 100, tx_hash: str = TX_HASH) -> dict:
     }
 
 
-class McpSecurityTests(unittest.TestCase):
+FROM_BLOCK = "522000000"
+LATEST_BLOCK = "522001000"
+
+
+class OfflineChainMixin:
+    """`create_payment_proposal` now searches PaymentExecuted logs, so a
+    proposal test has to say what the chain answers. The default answer is "no
+    invoice has been paid", which keeps every pre-existing assertion
+    meaningful and keeps the suite offline: without this the tool would reach a
+    real RPC and silently fall back to onChainHistory=UNCHECKED, which passes
+    the old assertions while testing nothing about the new path.
+
+    The stub sits at `_rpc_post`, the single transport chokepoint, so the real
+    `_rpc` and `_rpc_batch` logic (including batch id matching) stays under
+    test. Set `executed_refs` to mark refs as already paid.
+    """
+
+    executed_refs: set[str] = set()
+
+    def setUp(self):
+        super().setUp()
+        self.log_queries: list[dict] = []
+
+        def answer(call):
+            method, params = call["method"], call.get("params", [])
+            if method == "eth_blockNumber":
+                return LATEST_BLOCK and hex(int(LATEST_BLOCK))
+            if method == "eth_getLogs":
+                query = params[0]
+                self.log_queries.append(query)
+                # One value per topic position: this provider only allows the
+                # wide block range for an unfiltered query.
+                self.assertEqual(query["topics"], [mcp_server.PAYMENT_EXECUTED_TOPIC])
+                return [
+                    {"topics": [mcp_server.PAYMENT_EXECUTED_TOPIC, RUN_ID, ref]}
+                    for ref in sorted(self.executed_refs)
+                ]
+            raise AssertionError(f"unexpected RPC method {method}")
+
+        def rpc_post(payload):
+            if isinstance(payload, list):
+                return [
+                    {"jsonrpc": "2.0", "id": call["id"], "result": answer(call)}
+                    for call in payload
+                ]
+            return {"jsonrpc": "2.0", "id": 1, "result": answer(payload)}
+
+        for name, value in (("_rpc_post", None), ("PAYMENT_BATCH_FROM_BLOCK", FROM_BLOCK)):
+            patcher = (
+                patch.object(mcp_server, name, side_effect=rpc_post)
+                if value is None
+                else patch.object(mcp_server, name, value)
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+
+class McpSecurityTests(OfflineChainMixin, unittest.TestCase):
     def test_wrong_chain_abstains_before_reading_receipt(self):
         def rpc(method, _params):
             self.assertEqual(method, "eth_chainId")
@@ -130,7 +187,7 @@ POLICY = json.dumps({
 })
 
 
-class ProposalBoundaryTests(unittest.TestCase):
+class ProposalBoundaryTests(OfflineChainMixin, unittest.TestCase):
     """Round 3 red team (2026-12-04): each test pins one confirmed defect."""
 
     def propose(self, invoices, policy=POLICY, currency="ARGt"):
@@ -226,7 +283,7 @@ class RpcBoundaryTests(unittest.TestCase):
         self.assertIn("amount", result["message"])
 
 
-class Round4Tests(unittest.TestCase):
+class Round4Tests(OfflineChainMixin, unittest.TestCase):
     """Round 4 (2026-12-04): receipt identity, trust marker, tool metadata."""
 
     def rpc_with(self, fake_receipt):
@@ -280,7 +337,7 @@ class Round4Tests(unittest.TestCase):
         self.assertIn(mcp_server.UNTRUSTED, mcp_server.mcp.instructions)
 
 
-class DuplicateInvoiceTests(unittest.TestCase):
+class DuplicateInvoiceTests(OfflineChainMixin, unittest.TestCase):
     """Option B (2026-12-04): conflicting duplicates exclude every occurrence;
     identical duplicates keep the first and flag the rest."""
 
@@ -325,7 +382,7 @@ class DuplicateInvoiceTests(unittest.TestCase):
         self.assertEqual(result["totalAmount"], "7")
 
 
-class InvoiceIdVariantTests(unittest.TestCase):
+class InvoiceIdVariantTests(OfflineChainMixin, unittest.TestCase):
     """Option 4 (2026-12-04): flag non-canonical IDs and near-identical
     variants for human review; never merge or rewrite an ID."""
 
@@ -371,6 +428,205 @@ class InvoiceIdVariantTests(unittest.TestCase):
         # adding UTS #39 confusables later is a visible behavior change.
         result = self.propose([self.invoice("INV-1"), self.invoice("\u0406NV-1")])
         self.assertEqual(len(result["accepted"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class OnChainInvoiceHistoryTests(OfflineChainMixin, unittest.TestCase):
+    """Cross-batch invoice identity (2026-12-05).
+
+    The MCP keeps no history of its own: it searches the PaymentExecuted logs
+    of the deployed PaymentBatch, which is the only record of what was paid.
+    The key is keccak256 of the supplier's invoice NUMBER, not of the internal
+    slug: ops/src/domain/invoice.ts carries both and only `number` is hashed
+    into invoiceRef.
+    """
+
+    def propose(self, invoices, policy=POLICY):
+        with patch.dict("os.environ", {"VERTICE_POLICY_JSON": policy}):
+            return mcp_server.create_payment_proposal(invoices)
+
+    def invoice(self, **overrides):
+        base = {"invoiceId": "andina-1043", "invoiceNumber": "FC-A-0001-00001043",
+                "recipient": RECIPIENT, "amount": "10"}
+        return {**base, **overrides}
+
+    def test_ref_matches_the_deployed_identity(self):
+        """Pinned against viem, which is what the OPS layer uses to build a
+        real invoiceRef. A drift here searches the wrong key."""
+        self.assertEqual(
+            mcp_server._invoice_ref("FC-A-1"),
+            "0x0ebbfa74b43ab7ffd3d8c0f2c026741323abc2ab24a155d4eaf55c682626156a",
+        )
+        self.assertEqual(
+            mcp_server._invoice_ref("NF-e 123"),
+            "0xd4423e9c77bfda2508f0178c53a6746567665d798e86ad8f8ee646f469e16894",
+        )
+
+    def test_unpaid_invoice_is_ready_and_reported_checked(self):
+        result = self.propose([self.invoice()])
+        self.assertEqual(result["onChainHistory"], "CHECKED")
+        self.assertNotIn("onChainHistoryDetail", result)
+        item = result["accepted"][0]
+        self.assertEqual(item["onChainHistory"], "CHECKED")
+        self.assertEqual(item["invoiceRef"], mcp_server._invoice_ref("FC-A-0001-00001043"))
+
+    def test_exact_ref_already_paid_is_excluded(self):
+        self.executed_refs = {mcp_server._invoice_ref("FC-A-0001-00001043")}
+        result = self.propose([self.invoice()])
+        self.assertEqual(result["accepted"], [])
+        self.assertIn("ALREADY_EXECUTED_ON_CHAIN", result["excluded"][0]["reasons"])
+        self.assertEqual(result["totalAmount"], "0")
+
+    def test_case_variant_already_paid_is_excluded_and_named(self):
+        """The whole point: "fc-a-1" was paid in an earlier batch, so paying
+        "FC-A-1" now would be a second payment the contract cannot refuse,
+        because the two texts hash to different invoiceRefs."""
+        self.executed_refs = {mcp_server._invoice_ref("fc-a-1")}
+        result = self.propose([self.invoice(invoiceNumber="FC-A-1")])
+        self.assertEqual(result["accepted"], [])
+        excluded = result["excluded"][0]
+        self.assertIn("VARIANT_ALREADY_EXECUTED_ON_CHAIN", excluded["reasons"])
+        self.assertEqual(excluded["executedVariantForm"], "lower")
+        self.assertNotIn("ALREADY_EXECUTED_ON_CHAIN", excluded["reasons"])
+
+    def test_whitespace_variant_already_paid_is_caught(self):
+        self.executed_refs = {mcp_server._invoice_ref("FC-A-2")}
+        result = self.propose([self.invoice(invoiceNumber=" FC-A-2 ")])
+        self.assertEqual(result["accepted"], [])
+        self.assertIn("VARIANT_ALREADY_EXECUTED_ON_CHAIN", result["excluded"][0]["reasons"])
+
+    def test_unrelated_paid_invoice_does_not_exclude(self):
+        self.executed_refs = {mcp_server._invoice_ref("SOMETHING-ELSE")}
+        self.assertEqual(len(self.propose([self.invoice()])["accepted"]), 1)
+
+    def test_slug_is_not_used_as_the_preimage(self):
+        """Regression on the defect that blocked the first attempt: hashing
+        invoiceId would search a key the chain never recorded."""
+        self.executed_refs = {mcp_server._invoice_ref("andina-1043")}  # the slug
+        result = self.propose([self.invoice()])
+        self.assertEqual(len(result["accepted"]), 1, "the slug must not match")
+        self.assertEqual(
+            result["accepted"][0]["invoiceRef"],
+            mcp_server._invoice_ref("FC-A-0001-00001043"),
+        )
+
+    def test_invoice_without_a_number_is_unchecked_not_clean(self):
+        result = self.propose([self.invoice(invoiceNumber=None)])
+        item = result["accepted"][0]
+        self.assertEqual(item["onChainHistory"], "UNCHECKED")
+        self.assertEqual(result["onChainHistory"], "UNCHECKED")
+        self.assertIn("without an invoiceNumber", result["onChainHistoryDetail"])
+
+    def test_mixed_batch_is_partial_not_checked(self):
+        result = self.propose([self.invoice(), self.invoice(invoiceId="x", invoiceNumber=None)])
+        self.assertEqual(result["onChainHistory"], "PARTIAL")
+        states = sorted(item["onChainHistory"] for item in result["accepted"])
+        self.assertEqual(states, ["CHECKED", "UNCHECKED"])
+
+    def test_unconfigured_from_block_is_unchecked_not_a_silent_pass(self):
+        """A fromBlock later than the deployment would miss older payments, so
+        an absent one must never be guessed."""
+        with patch.object(mcp_server, "PAYMENT_BATCH_FROM_BLOCK", ""):
+            result = self.propose([self.invoice()])
+        self.assertEqual(result["onChainHistory"], "UNCHECKED")
+        self.assertIn("VERTICE_PAYMENT_BATCH_FROM_BLOCK", result["onChainHistoryDetail"])
+        self.assertEqual(result["accepted"][0]["onChainHistory"], "UNCHECKED")
+
+    def test_rpc_failure_degrades_to_unchecked_without_excluding(self):
+        """Honest degradation: the invoice stays proposable, but the result
+        says the check did not happen. Excluding would make proposals depend
+        on RPC uptime; reporting CHECKED would be a false clean history."""
+        with patch.object(mcp_server, "_rpc_post", side_effect=RuntimeError("RPC unavailable: down")):
+            result = self.propose([self.invoice()])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["onChainHistory"], "UNCHECKED")
+        self.assertIn("down", result["onChainHistoryDetail"])
+        self.assertEqual(len(result["accepted"]), 1)
+
+    def test_too_many_windows_is_unchecked_not_partially_checked(self):
+        with patch.object(mcp_server, "LOG_BLOCK_SPAN", 10), patch.object(
+            mcp_server, "MAX_LOG_QUERIES", 5
+        ):
+            result = self.propose([self.invoice()])
+        self.assertEqual(result["onChainHistory"], "UNCHECKED")
+        self.assertIn("exceed the 5 query limit", result["onChainHistoryDetail"])
+
+    def test_query_count_does_not_grow_with_the_invoice_count(self):
+        """The whole reason the events are read instead of filtered by an
+        invoiceRef topic array: the provider caps an OR-array query at 100,000
+        blocks instead of 10,000,000."""
+        self.propose([self.invoice(invoiceId=f"i{n}", invoiceNumber=f"FC-{n}") for n in range(40)])
+        self.assertEqual(len(self.log_queries), 1)
+
+    def test_block_range_is_windowed_under_the_provider_cap(self):
+        with patch.object(mcp_server, "LOG_BLOCK_SPAN", 400):
+            self.propose([self.invoice()])
+        spans = [
+            (int(query["fromBlock"], 16), int(query["toBlock"], 16))
+            for query in self.log_queries
+        ]
+        self.assertEqual(spans[0][0], int(FROM_BLOCK))
+        self.assertEqual(spans[-1][1], int(LATEST_BLOCK))
+        for (_, stop), (start, _) in zip(spans, spans[1:]):
+            self.assertEqual(start, stop + 1, "windows must tile without a gap")
+        for start, stop in spans:
+            self.assertLessEqual(stop - start + 1, 400)
+
+    def test_one_window_is_queried_once_per_proposal(self):
+        self.propose([self.invoice(), self.invoice()])
+        self.assertEqual(len(self.log_queries), 1)
+
+    def test_no_chain_query_when_no_invoice_has_a_number(self):
+        result = self.propose([self.invoice(invoiceNumber=None)])
+        self.assertEqual(self.log_queries, [])
+        self.assertEqual(result["onChainHistory"], "UNCHECKED")
+
+    def test_malformed_log_entries_are_refused(self):
+        for logs in ([{"topics": []}], [{"topics": [mcp_server.PAYMENT_EXECUTED_TOPIC, RUN_ID]}],
+                     ["not-an-object"], [{"topics": [mcp_server.PAYMENT_EXECUTED_TOPIC, RUN_ID, "0xzz"]}],
+                     "not-a-list"):
+            with self.subTest(logs=logs):
+                with patch.object(
+                    mcp_server, "_rpc_batch", return_value=[logs]
+                ), self.assertRaises((RuntimeError, ValueError)):
+                    mcp_server._paid_invoice_refs(SENDER)
+
+
+class RpcBatchTests(unittest.TestCase):
+    def test_results_are_matched_by_id_not_by_position(self):
+        """A JSON-RPC batch response may legally arrive reordered. Read
+        positionally, each call would be answered by another call's result."""
+        reordered = [
+            {"jsonrpc": "2.0", "id": 1, "result": "0xbb"},
+            {"jsonrpc": "2.0", "id": 0, "result": "0xaa"},
+        ]
+        with patch.object(mcp_server, "_rpc_post", return_value=reordered):
+            self.assertEqual(
+                mcp_server._rpc_batch([("eth_call", []), ("eth_call", [])]),
+                ["0xaa", "0xbb"],
+            )
+
+    def test_errored_or_incomplete_batch_fails_closed(self):
+        bad_bodies = [
+            [{"jsonrpc": "2.0", "id": 0, "error": {"code": -32000}}, {"jsonrpc": "2.0", "id": 1, "result": "0x1"}],
+            [{"jsonrpc": "2.0", "id": 0, "result": "0x1"}],
+            [{"jsonrpc": "2.0", "id": 0, "result": "0x1"}, {"jsonrpc": "2.0", "id": 0, "result": "0x1"}],
+            [{"jsonrpc": "2.0", "id": 9, "result": "0x1"}, {"jsonrpc": "2.0", "id": 1, "result": "0x1"}],
+            {"jsonrpc": "2.0", "id": 0, "result": "0x1"},
+            ["not-an-object", {"jsonrpc": "2.0", "id": 1, "result": "0x1"}],
+        ]
+        for body in bad_bodies:
+            with self.subTest(body=body):
+                with patch.object(mcp_server, "_rpc_post", return_value=body):
+                    with self.assertRaises(RuntimeError):
+                        mcp_server._rpc_batch([("eth_call", []), ("eth_call", [])])
+
+    def test_empty_batch_makes_no_request(self):
+        with patch.object(mcp_server, "_rpc_post", side_effect=AssertionError("must not post")):
+            self.assertEqual(mcp_server._rpc_batch([]), [])
 
 
 if __name__ == "__main__":
