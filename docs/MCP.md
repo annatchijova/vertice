@@ -135,7 +135,7 @@ objects, and non-ASCII digits are excluded (`MISSING_INVOICE_ID`,
 
 `create_payment_proposal` excludes an unapproved recipient as `POSSIBLE_TYPO` (with a
 `typoSuggestion` field) instead of the generic `RECIPIENT_NOT_APPROVED` when it differs
-from exactly one approved address by 1-2 characters — see TECHNICAL_README.md for the
+from exactly one approved address by 1-2 characters — see TECHNICAL_README_EN.md for the
 exact rule and its separate counterpart in the OPS frontend. It never auto-corrects.
 
 ## Configuration

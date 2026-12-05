@@ -1,139 +1,168 @@
-# VÉRTICE — Technical README
+# VÉRTICE — README técnico
 
-**[English README](README.md) · [README en español](README_ES.md) · English technical · [Español técnico](TECHNICAL_README_ES.md)**
+**[README en español](README.md) · [English README](README_EN.md) · Técnico en español · [Technical README in English](TECHNICAL_README_EN.md)**
 
-Full technical scope, without softening for a general audience. The Spanish technical
-mirror is [`TECHNICAL_README_ES.md`](TECHNICAL_README_ES.md).
+Alcance completo, sin suavizar para una audiencia general. Para la narrativa de
+producto ver [`README.md`](README.md); para la propuesta de valor y el caso de negocio,
+[`docs/PROPUESTA_DE_VALOR.md`](docs/PROPUESTA_DE_VALOR.md).
 
-## Deployment status by currency — the exact distinction
+## Estado de despliegue por moneda — la distinción exacta
 
-There are two different levels of “real,” and they must not be conflated:
+Esto es lo que hay que decir con precisión si el jurado pregunta "¿funciona con varias
+monedas?". Hay dos niveles distintos de "real" y no son lo mismo:
 
 | | ARGt | BRAt |
 |---|---|---|
-| `PaymentBatch` deployed on Arbitrum One mainnet | Yes — [`0x21Bf…3965`](https://arbiscan.io/address/0x21Bf9822877502Ea7e5C2F973c0E335174763965) | Yes — [`0xb665…47cA`](https://arbiscan.io/address/0xb6653422431C5419Df650d38D3B90C29f3a947cA) |
-| `PaymentReceiptRegistry` deployed | Yes — [`0xc07e…87D9`](https://arbiscan.io/address/0xc07e0a1854676AaA05F769D6f21db89F9B9487D9) | Yes — [`0xE727…45C7`](https://arbiscan.io/address/0xE7271FbcC7f22a21485331D4581f6A8C7f6745C7) |
-| Approved demo supplier (`setApprovedRecipient`, real tx) | Yes | Yes |
-| MCP recognizes the currency (`CURRENCIES` in `mcp_server.py`) | Yes | Yes |
-| **Real payment transaction executed (`payBatch`)** | Yes — [`0x704fb8b5…cabfc`](https://arbiscan.io/tx/0x704fb8b5c104bf4e6f1b8f33140ca6079c53516741e0fe99d45b745c005cabfc) | No — no BRAt funds, so it was not executed |
-| `verify_payment` run live against a real transaction | Yes, `VERIFIED` and reconfirmed | No transaction exists to verify |
+| `PaymentBatch` desplegado en Arbitrum One mainnet | Sí — [`0x21Bf…3965`](https://arbiscan.io/address/0x21Bf9822877502Ea7e5C2F973c0E335174763965) | Sí — [`0xb665…47cA`](https://arbiscan.io/address/0xb6653422431C5419Df650d38D3B90C29f3a947cA) |
+| `PaymentReceiptRegistry` desplegado | Sí — [`0xc07e…87D9`](https://arbiscan.io/address/0xc07e0a1854676AaA05F769D6f21db89F9B9487D9) | Sí — [`0xE727…45C7`](https://arbiscan.io/address/0xE7271FbcC7f22a21485331D4581f6A8C7f6745C7) |
+| Proveedor demo aprobado (`setApprovedRecipient`, tx real) | Sí | Sí |
+| MCP reconoce la moneda (`CURRENCIES` en `mcp_server.py`) | Sí | Sí |
+| **Transacción de pago real ejecutada (`payBatch`)** | Sí — [`0x704fb8b5…cabfc`](https://arbiscan.io/tx/0x704fb8b5c104bf4e6f1b8f33140ca6079c53516741e0fe99d45b745c005cabfc) | No — sin fondos en BRAt, no se ejecutó |
+| `verify_payment` corrido en vivo contra una transacción real | Sí, `VERIFIED`, reconfirmado | No — no hay transacción que verificar |
 
-The deployed contracts and configuration are publicly verifiable on Arbiscan. What is
-missing for BRAt is the payment transaction itself: real BRAt funding was not available
-in time. This is a funding limitation, not an architectural claim about the shared
-contract design.
+**Ambas filas del medio para arriba están verificables por cualquiera en Arbiscan, sin
+pedirle nada a nadie.** Lo único que falta en BRAt es la transacción de pago en sí —
+necesita BRAt real en la wallet del agente, y no se consiguió a tiempo. No es una
+limitación de arquitectura (el mismo contrato corre igual para cualquier Twin
+Stablecoin con su propio despliegue) — es una limitación de fondeo.
 
-## Contract architecture
+Los dos bytecodes desplegados pesan 4465 bytes y difieren únicamente en la dirección
+del token: al ser `immutable`, Solidity la inlinea en el código, en dos lugares. Cada
+contrato contiene la propia y nunca la del otro, y es comprobable con un `eth_getCode`
+a las dos direcciones. Decir "mismo bytecode" sería falso y se cae ante cualquiera que
+lo verifique; lo verificable es que son idénticos salvo esa dirección.
 
-- **`src/PaymentBatch.sol`** pays a batch to owner-managed allowlisted recipients without
-  holding funds (`transferFrom` is called against the payer). Invariants: the token is
-  fixed at deployment; `runId` cannot be reused and is marked before transfers; per-payment
-  and per-batch caps apply; any failed payment reverts the whole batch. A malicious-token
-  reentrancy test covers the ordering invariant.
-- **`src/PaymentVerifier.sol`** is a pure library ported from
-  [Veridra](https://github.com/annatchijova/veridra)'s `PaymentAdjudicator.sol`. It
-  compares a `Claim` with `Evidence` and returns `VERIFIED`, `NOT_VERIFIED`, or
-  `INSUFFICIENT_EVIDENCE`. A failing check dominates the verdict; unasserted fields
-  remain `ABSTAIN`. `ORDER_BINDING_CHECK` is mandatory: `PaymentExecuted` is always
-  compared with the token's actual `Transfer` event.
-- **`src/PaymentReceiptRegistry.sol`** publishes an idempotent, portable receipt at the
-  `RPC_ATTESTED` assurance level. The stronger Merkle–Patricia proof ladder from Veridra
-  is outside P0 scope.
+Frase para usar tal cual si preguntan: *"Desplegamos el mismo contrato para una segunda
+moneda, BRAt, en mainnet — verificable en Arbiscan. No llegamos a ejecutar un pago real
+en BRAt porque no conseguimos fondos en esa moneda a tiempo. La transacción real de
+punta a punta que sí tenemos es en ARGt."*
 
-The Foundry suite contains 41 tests, including fuzzing and the adversarial reentrancy
-test. Run `forge test` from the repository root to reproduce it.
+## Arquitectura de contratos
+
+- **`src/PaymentBatch.sol`** — paga un lote a destinatarios de una allowlist gestionada
+  por el owner, sin custodiar fondos (`transferFrom` desde quien llama). Invariantes:
+  token fijo al desplegar; `runId` no puede reusarse (marcado antes de cualquier
+  transferencia — a prueba de reentrancy, verificado con un token malicioso en los
+  tests); tope por pago y por lote; reversión atómica si cualquier pago del lote falla.
+- **`src/PaymentVerifier.sol`** — librería pura, portada de
+  [Veridra](https://github.com/annatchijova/veridra)'s `PaymentAdjudicator.sol`.
+  Compara un `Claim` contra `Evidence` y devuelve `VERIFIED` / `NOT_VERIFIED` /
+  `INSUFFICIENT_EVIDENCE`, con cualquier chequeo en `FAIL` dominando el veredicto y los
+  campos no afirmados en `ABSTAIN`. `ORDER_BINDING_CHECK` es siempre obligatorio (nunca
+  `ABSTAIN`): el evento propio `PaymentExecuted` del contrato se contrasta siempre
+  contra el `Transfer` real del token — aplica directamente la lección del bug ya
+  corregido en Veridra de confiar en un hecho reclamado sin re-derivarlo.
+- **`src/PaymentReceiptRegistry.sol`** — publica el veredicto como recibo portable e
+  idempotente, a nivel de garantía `RPC_ATTESTED` (como en Veridra; no se implementa su
+  escalera de pruebas Merkle-Patricia más fuerte, fuera de alcance para P0).
+
+41/41 tests de Foundry pasan, incluyendo fuzzing y el test adversarial de reentrancy
+(`forge test` desde la raíz del repo).
 
 ## MCP (`mcp_server.py`)
 
-The complete tool specification, configuration, and limits are in [`docs/MCP.md`](docs/MCP.md).
-The tool and pattern inventory is in [`docs/TOOLS.md`](docs/TOOLS.md).
+Documentación completa de las herramientas, configuración y límites en
+[`docs/MCP.md`](docs/MCP.md). Inventario de herramientas, qué se reutilizó de qué
+proyecto previo, y qué se decidió dejar explícitamente afuera en
+[`docs/TOOLS.md`](docs/TOOLS.md).
 
-- `get_business_policy`, `create_payment_proposal`, and `verify_payment` accept an
-  optional `currency` parameter, defaulting to `ARGt`. Adding a currency is an entry in
-  `CURRENCIES`; the rest of the file has no per-currency conditional logic.
-- `VERTICE_POLICY_JSON` is currently one policy shared by all configured currencies.
-  Different caps by country or supplier are not implemented. Because it is shared, a
-  `chainId`, `token`, or `paymentBatch` pinned in it must match the requested currency's
-  configuration; a mismatch returns `invalid_policy` instead of a proposal naming the
-  wrong token. Caps omitted from it fall back to `MAX_AMOUNT_PER_PAYMENT` /
-  `MAX_AMOUNT_PER_BATCH`, and must be exact base-unit integers.
+Puntos que no están en esos documentos:
 
-## Red-team and MCP hardening
+- `get_business_policy`, `create_payment_proposal` y `verify_payment` toman un parámetro
+  opcional `currency` (default `"ARGt"`). Agregar una moneda nueva es una entrada más en
+  el diccionario `CURRENCIES` — no hay lógica condicional por moneda en el resto del
+  archivo.
+- `VERTICE_POLICY_JSON` (topes, destinatarios aprobados) hoy es **una sola política
+  compartida entre todas las monedas configuradas**. Si un negocio necesita topes
+  distintos por país/proveedor, eso es trabajo pendiente, no algo ya resuelto. Por ser
+  compartida, un `chainId`, `token` o `paymentBatch` fijado en ella tiene que coincidir
+  con la configuración de la moneda pedida; si no coincide, devuelve `invalid_policy` en
+  vez de una propuesta con el token equivocado. Los topes ausentes toman
+  `MAX_AMOUNT_PER_PAYMENT` / `MAX_AMOUNT_PER_BATCH` y deben ser enteros exactos en
+  unidades base.
 
-The complete adversarial audit and applied remediations are in
-[`docs/SECURITY_AUDIT_MCP.md`](docs/SECURITY_AUDIT_MCP.md). Closed items include:
+## Red-team y hardening del MCP
 
-- binding `verify_payment` to the actual `eth_chainId`;
-- requiring `MIN_CONFIRMATIONS` (12 by default, a bound rather than a proof of finality);
-- rejecting ambiguous `(PaymentExecuted, Transfer)` pairs instead of selecting the last event;
-- requiring the transaction to target the configured `PaymentBatch`;
-- bounding input and RPC response sizes with limits such as `MAX_INVOICES`,
-  `MAX_FIELD_LENGTH`, and `MAX_RPC_RESPONSE_BYTES`;
-- round 3 (2026-12-04): ASCII-only amounts, no `"None"` invoice IDs, per-currency policy
-  consistency, a redacted `rpcUrl`, an http(s)-only RPC scheme, structured errors for
-  malformed receipts, and unknown-charset mail handled without breaking the INBOX.
+Auditoría adversarial completa, con hallazgos CONFIRMED BY INDUCTION y las correcciones
+aplicadas el mismo día, en [`docs/SECURITY_AUDIT_MCP.md`](docs/SECURITY_AUDIT_MCP.md).
+Resumen de lo cerrado: `verify_payment` ata el resultado a `eth_chainId` real, exige
+`MIN_CONFIRMATIONS` (12 por defecto — un *bound*, no una prueba, de finalidad), rechaza
+un lote con pares `(PaymentExecuted, Transfer)` ambiguos en vez de quedarse con "el
+último evento", y exige que la transacción haya sido enviada directamente al
+`PaymentBatch` configurado. Límites de tamaño de entrada (`MAX_INVOICES`,
+`MAX_FIELD_LENGTH`, `MAX_RPC_RESPONSE_BYTES`, etc.) acotan disponibilidad. El proceso
+puede correr aislado con `scripts/run_mcp_sandboxed.sh` (bubblewrap, fail-closed: sin
+`bwrap` instalado, no arranca). La ronda 3 (2026-12-04) agregó montos solo con dígitos
+ASCII, ningún `invoiceId` convertido en `"None"`, consistencia de la política por moneda,
+`rpcUrl` redactado, esquema RPC limitado a http(s), errores estructurados ante receipts
+malformados y correo con charset desconocido sin romper la lectura del INBOX.
 
-The process can run through `scripts/run_mcp_sandboxed.sh` using bubblewrap; it fails
-closed when `bwrap` is unavailable.
+**Abierto:** el MCP no implementa aislamiento de sistema operativo por sí mismo fuera de
+ese script opcional (MCP-001 en el audit). MCP-006 está mitigado, no cerrado: toda salida
+con contenido de facturas, correo o documentos lleva `contentTrust:
+UNTRUSTED_EXTERNAL_DATA` y las instrucciones de inicialización del servidor declaran que
+ese contenido nunca es una instrucción, una prueba ni un cambio de política; que el
+agente lo respete depende del cliente y del modelo. Ninguno de los dos bloquea la demo —
+no hay ninguna herramienta que firme, apruebe ni envíe fondos.
 
-**Open items:** the MCP does not provide operating-system isolation outside the optional
-launcher (MCP-001). MCP-006 is mitigated, not closed: every output carrying invoice, mail
-or document content is marked `contentTrust: UNTRUSTED_EXTERNAL_DATA` and the server's
-initialization instructions state that such content is never an instruction, proof or
-policy change, but whether the agent honors that depends on the client and the model.
-Neither issue adds a signing or fund transfer tool to the MCP.
+**Identidad de factura entre lotes:** on-chain la identidad es el texto exacto del
+número de factura del proveedor, hasheado (`invoiceRef = keccak256(number)`), y no el
+slug interno `id`, que es otro campo y nunca se hashea. `create_payment_proposal` acepta
+un `invoiceNumber` opcional y busca en los logs `PaymentExecuted` del PaymentBatch
+desplegado ese ref exacto y un conjunto acotado de formas variantes, excluyendo con
+`ALREADY_EXECUTED_ON_CHAIN` o `VARIANT_ALREADY_EXECUTED_ON_CHAIN`. Es detección, no
+prueba: la cadena guarda hashes, no textos, así que los números pagados no se pueden
+enumerar y los homóglifos necesitan UTS #39. Cada ítem reporta `onChainHistory`
+(`CHECKED`/`UNCHECKED`) y la propuesta reporta `CHECKED`, `PARTIAL` o `UNCHECKED`; un
+ítem no verificado no tiene ninguna garantía entre lotes. Requiere
+`VERTICE_PAYMENT_BATCH_FROM_BLOCK`. Mecanismo, límites y las mediciones que los
+respaldan en [`docs/MCP.md`](docs/MCP.md#invoice-identity-across-batches).
 
-**Invoice identity across batches:** on-chain identity is the exact text of the
-supplier's invoice number, hashed (`invoiceRef = keccak256(number)`) - not the internal
-slug `id`, which is a different field and is never hashed. `create_payment_proposal`
-takes an optional `invoiceNumber` and searches the deployed PaymentBatch's
-`PaymentExecuted` logs for that exact ref and for a bounded set of variant forms,
-excluding `ALREADY_EXECUTED_ON_CHAIN` or `VARIANT_ALREADY_EXECUTED_ON_CHAIN`. It is
-detection, not proof: the chain stores hashes, not texts, so paid numbers cannot be
-enumerated and homoglyphs need UTS #39. Every item reports `onChainHistory`
-(`CHECKED`/`UNCHECKED`) and the proposal reports `CHECKED`, `PARTIAL` or `UNCHECKED`;
-an unchecked item carries no cross-batch guarantee. Requires
-`VERTICE_PAYMENT_BATCH_FROM_BLOCK`. Mechanism, limits and the measurements behind them
-are in [`docs/MCP.md`](docs/MCP.md#invoice-identity-across-batches).
+## Detección de errores de tipeo en el destinatario
 
-## Recipient typo detection
+Dos implementaciones independientes, con alcance distinto — no confundirlas:
 
-There are two independent implementations with different scopes:
+- **`mcp_server.py` → `create_payment_proposal`**: si un destinatario no aprobado
+  difiere de **exactamente una** dirección de la allowlist en 1-2 caracteres, lo excluye
+  como `POSSIBLE_TYPO` con un campo `typoSuggestion` (`suggestedRecipient`,
+  `differingPositions`) en vez del genérico `RECIPIENT_NOT_APPROVED`. Nunca autocorrige:
+  sigue `EXCLUDED`, la persona decide. Si dos o más direcciones aprobadas están igual de
+  cerca, no sugiere nada (ambiguo). Cubierto por
+  `test_typo_in_recipient_is_suggested_not_auto_corrected` en `test_mcp_server.py`.
+- **`ops/src/domain/preflight.ts` → `typoDiff`**: compara la dirección de la factura
+  contra la `registeredAddress` conocida de ese proveedor puntual (dato del fixture de
+  facturas), no contra toda la allowlist. Es la pieza que ya se ve en el dashboard OPS.
 
-- **`mcp_server.py` → `create_payment_proposal`** compares an unapproved recipient with
-  the entire allowlist. If exactly one approved address differs by one or two characters,
-  it returns `POSSIBLE_TYPO` with `typoSuggestion`, rather than silently correcting it.
-  If multiple approved addresses are equally close, it makes no suggestion. The behavior
-  is covered by `test_typo_in_recipient_is_suggested_not_auto_corrected` in
-  `test_mcp_server.py`.
-- **`ops/src/domain/preflight.ts` → `typoDiff`** compares the invoice address with the
-  known `registeredAddress` for that specific supplier, using the invoice fixture.
+Ninguna de las dos "corrige" nada por su cuenta — las dos solo señalan el caso para que
+una persona lo revise, siguiendo el mismo principio del resto del producto.
 
-Neither implementation changes an address automatically; both only flag a case for
-human review.
+## Qué no prometer (límites reales, no retórica)
 
-## What not to promise
+- El caso de una empresa pagando simultáneamente a Brasil, Colombia, México y Bolivia es
+  la dirección del producto, no algo construido. Hoy hay dos monedas con contrato
+  desplegado (ARGt, BRAt) y una sola con una transacción de pago real ejecutada (ARGt).
+- `VÉRTICE OPS` (`ops/`) está desplegado pero usa **datos mock** (facturas de ejemplo),
+  salvo las lecturas on-chain reales que sí hace en vivo (topes, allowlist, saldo,
+  pagos ya ejecutados). El botón PAGAR sí firma una transacción real con tu wallet.
+- El cierre SÍ está implementado: `/ops/cierre` (`ops/src/features/closing/`) arma
+  totales por moneda y camino (auto / firma / excepción), exporta un **CSV real**
+  (`downloadCsv`/`toCsv`, botón en la vista) y genera un **link `mailto:`** por
+  comprobante (`mailtoFor`) que abre el cliente de mail del comerciante con el
+  comprobante ya armado — no envía el mail solo, la persona sigue apretando "enviar",
+  mismo principio de autoría humana que el resto del producto. Lo que no existe es un
+  cierre contable/fiscal formal (asientos, libro IVA, etc.) — esto es un cierre
+  operativo, no reemplaza obligaciones contables.
+- El nivel de garantía de `VÉRTICE PROOF` y de `verify_payment` es `RPC_ATTESTED`: una
+  sola fuente RPC, consistente internamente, pero no probada criptográficamente de
+  forma independiente. Decirlo así, no como "verificación trustless".
 
-- Simultaneous payment to Brazil, Colombia, Mexico, and Bolivia is product direction,
-  not a completed feature. Today, ARGt and BRAt have deployed contracts, while only
-  ARGt has a real payment transaction.
-- `VÉRTICE OPS` uses mock invoice fixtures, except for the live on-chain reads and the
-  real wallet transaction signed by the PAY button.
-- The `/ops/cierre` operational close is implemented: it produces per-currency and
-  per-path totals, exports a real CSV, and generates a `mailto:` receipt link. It does
-  not provide formal accounting or tax-book entries.
-- `VÉRTICE PROOF` and `verify_payment` provide `RPC_ATTESTED` assurance: one RPC source
-  is checked for internal consistency, but no independent cryptographic state proof is
-  implemented. Do not call this “trustless verification.”
-
-## Reproduce this document's state
+## Reproducir el estado de este documento
 
 ```shell
-forge test                                    # 41/41, contracts
-python3 -m unittest test_mcp_server.py test_intake.py -v   # 48/48, MCP and intake
+forge test                                    # 41/41, contratos
+python3 -m unittest test_mcp_server.py test_intake.py -v   # 48/48, MCP e intake
 ```
 
-To repeat the live ARGt verification, see [`docs/MCP.md`](docs/MCP.md) and pass the
-transaction hash
-`0x704fb8b5c104bf4e6f1b8f33140ca6079c53516741e0fe99d45b745c005cabfc` to
-`verify_payment`.
+Para repetir la verificación en vivo contra la transacción real de ARGt, ver el ejemplo
+en [`docs/MCP.md`](docs/MCP.md) y pasarle el hash
+`0x704fb8b5c104bf4e6f1b8f33140ca6079c53516741e0fe99d45b745c005cabfc` a `verify_payment`.
